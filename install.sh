@@ -12,15 +12,6 @@ SRV_ROOT="${SRV_ROOT:-/root/catmi/sing-box}"
 CLI_ROOT="${CLI_ROOT:-/opt/sb-client}"
 SRC_DIR="${SRC_DIR:-$SRV_ROOT/src-upstream}"
 RED='\033[31m'; GREEN='\033[32m'; YELLOW='\033[33m'; BLUE='\033[36m'; PLAIN='\033[0m'
-
-# 界面符号。★ **必须在这里给默认值**，理由不是好看：
-#   本脚本第 9 行是 `set -u`，而它在**全新机器**上跑的第一段就是服务端初始化 ——
-#   一个"只在某一行用到"的装饰符号漏了定义，就会让整个安装**直接中断**。
-#   实测（2026-10-11 全新机，服务端初始化）：
-#       /tmp/catmi-proxy.XXXX: line 303: ARROW: unbound variable
-#   卡在「正在初始化 Sing-box 服务端...」。装饰性符号**永远不该有能力让安装失败**，
-#   所以统一放在这里兜底，而不是在用到的地方随手写一个 —— 那样下一次改版还会漏。
-ARROW='→'
 info(){ printf "${BLUE}[INFO] %s${PLAIN}\n" "$*"; }
 ok(){   printf "${GREEN}[OK]   %s${PLAIN}\n" "$*"; }
 warn(){ printf "${YELLOW}[WARN] %s${PLAIN}\n" "$*"; }
@@ -163,8 +154,10 @@ status_block() {
     local st="未运行"; [[ "$srvSta" == "active" ]] && st="运行"
     local ver; ver=$(server_ver); [[ -z "$ver" && -f "$CLI_ROOT/core/sing-box" ]] && ver=$("$CLI_ROOT/core/sing-box" version 2>/dev/null|head -1|awk '{print $3}')
     local cn; cn=$(ls "$SRV_ROOT"/config/*.json 2>/dev/null | grep -cv '^-')
-    printf "Sing-box 状态: %s%s%s   版本: %s%s%s   配置目录: %s   节点数: %s%s\n" \
-        "$([[ $st == 运行 ]] && echo "$GREEN" || echo "$RED")" "$st" "$PLAIN" "$GREEN" "${ver:--}" "$PLAIN" "$SRV_ROOT" "$GREEN" "${cn:-0}"
+    local sver; sver=$(cat "$SRV_ROOT/VERSION" 2>/dev/null | tr -d '[:space:]')
+    printf "Sing-box 状态: %s%s%s   内核: %s%s%s   面板: %s%s%s   配置目录: %s   节点数: %s%s\n" \
+        "$([[ $st == 运行 ]] && echo "$GREEN" || echo "$RED")" "$st" "$PLAIN" "$GREEN" "${ver:--}" "$PLAIN" \
+        "$BLUE" "${sver:--}" "$PLAIN" "$SRV_ROOT" "$GREEN" "${cn:-0}"
     # service 状态行 (参考 xray 风格)
     [[ -d /run/systemd/system ]] && printf "服务(systemd): %s%s%s\n" "$([[ $(systemctl is-enabled sing-box 2>/dev/null) == enabled ]] && echo $GREEN已启用 || echo $YELLOW未启用)" "$PLAIN" ""
 }
@@ -172,6 +165,7 @@ status_block() {
 rsync_files() {
     cp -rf "$SRC_DIR/src/conf/." "$SRV_ROOT/conf/" 2>/dev/null
     cp -f "$SRC_DIR/src/sing-box.sh" "$SRV_ROOT/" 2>/dev/null
+    cp -f "$SRC_DIR/VERSION" "$SRV_ROOT/VERSION" 2>/dev/null
     chmod +x "$SRV_ROOT/sing-box.sh" "$SRV_ROOT/conf/"*.sh 2>/dev/null
     ok "服务端脚本已热更新"
 }
@@ -189,6 +183,17 @@ rsync_files() {
 #
 fetch_soft() {
     local cur new
+    # ---- 版本探针 (VERSION 文件, 内容哈希) ----
+    # 老用户 (tarball/无 .git) 以前每次都整包重下, 而且没有"是不是最新"的判据。
+    # 现在先取一个几字节的 VERSION 比一下: 相同就 10 (已是最新), 一个文件都不用下。
+    local v_cur v_rem
+    v_cur=$(cat "$SRV_ROOT/VERSION" 2>/dev/null | tr -d '[:space:]')
+    if [[ -n "$v_cur" ]]; then
+        v_rem=$(curl -fsSL --max-time 8 "$REPO/raw/refs/heads/main/VERSION" 2>/dev/null | tr -d '[:space:]')
+        if [[ -n "$v_rem" && "$v_cur" == "$v_rem" ]]; then
+            return 10
+        fi
+    fi
     if [[ -d "$SRC_DIR/.git" ]]; then
         git -C "$SRC_DIR" fetch -q --depth 1 origin main 2>/dev/null || return 2
         cur=$(git -C "$SRC_DIR" rev-parse HEAD 2>/dev/null)
