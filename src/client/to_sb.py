@@ -272,7 +272,7 @@ def clash_to_outbound(d, prefix=""):
     if not sbtype:
         return None
     name = str(d.get("name") or d.get("server") or sbtype)
-    ob = {"type": sbtype, "tag": (prefix + name) if prefix else name,
+    ob = {"type": sbtype, "tag": _prefixed(prefix, name),
           "server": d.get("server"), "server_port": int(d.get("port") or 0)}
     if not ob["server"] or not ob["server_port"]:
         return None
@@ -380,6 +380,20 @@ def clash_to_outbound(d, prefix=""):
 # --------------------------------------------------------------------------
 # share URI
 # --------------------------------------------------------------------------
+def _prefixed(prefix, name):
+    """给节点名加订阅前缀 —— **幂等**。
+
+    服务端生成的节点名已经带内核标识（SB-…）时，再拼一次前缀会变成
+    SB-SB-…；客户端按前缀登记订阅、按名字存节点，重复前缀不会报错，
+    只会在列表里堆一串看不出区别的名字。所以已经带前缀就原样返回。
+    """
+    if not prefix:
+        return name
+    if name.startswith(prefix):
+        return name
+    return prefix + name
+
+
 def uri_to_outbound(line, prefix=""):
     s = line.strip()
     if "://" not in s:
@@ -430,7 +444,7 @@ def _vmess_uri(rest, frag, prefix):
     # 把整条订阅判成 0 节点。老链接 (含本面板 2026-10 以前发的) 把名字放在
     # #片段, 两种都认。
     name = str(d.get("ps") or "").strip() or frag
-    ob = {"type": "vmess", "tag": (prefix + name) if prefix else name,
+    ob = {"type": "vmess", "tag": _prefixed(prefix, name),
           "server": d.get("add"), "server_port": int(d.get("port") or 0),
           # 标准字段名是 "id"; 本面板 2026-10 之前发出去的链接写的是 "uuid"
           "uuid": d.get("id") or d.get("uuid") or "",
@@ -514,7 +528,7 @@ def _std_uri(scheme, rest, frag, prefix):
         user, pwd = userinfo, ""
 
     sbtype = CLASH_TYPE.get(scheme, scheme)
-    ob = {"type": sbtype, "tag": (prefix + frag) if prefix else frag,
+    ob = {"type": sbtype, "tag": _prefixed(prefix, frag),
           "server": host, "server_port": port}
 
     sec = (qd.get("security") or "").lower()
@@ -699,7 +713,7 @@ def convert(data, prefix=""):
             keep = []
             for o in obs:
                 if prefix and o.get("tag"):
-                    o["tag"] = prefix + o["tag"]
+                    o["tag"] = _prefixed(prefix, o["tag"])
                 if _keep(o, tag=o.get("tag")):
                     keep.append(o)
             rep["ok"] = len(keep)

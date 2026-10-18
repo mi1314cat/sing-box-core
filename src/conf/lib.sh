@@ -428,8 +428,11 @@ sb_ask_server_name() {
     #   2) 缓存让第二次运行连单协议也不问, 用户想改名字都没机会。
     # 现在: 一律问, 回车即默认。分享链接里能看到结果, 改错了重跑一次就行。
     local flag; flag=$(sb_flag_emoji)
-    local def="${flag:+${flag} }$(_sb_hostname)"
-    [[ -n "$def" ]] || def="Sing-Box"
+    # 2026-10-18 统一命名约定: 旗帜 + 内核默认值 + 协议形态。
+    # SB 内核默认值 = "SB" → 🇺🇸 SB-anytls01-TLS; 想区分机器就在这里自定义
+    # (比如 RN / HK)。以前默认取 hostname, 三台机器名字各不相同。
+    local def="${flag:+${flag} }SB"
+    [[ -n "$def" ]] || def="SB"
     local v; v=$(safe_read "服务器标识 (节点名前缀)" "$def")
     [[ -n "$v" ]] || v="$def"
     # 用户只想改名字时, 旗帜要自动保住。
@@ -455,9 +458,9 @@ sb_server_name() {
     if [[ -n "${SB_SERVER_NAME:-}" ]]; then printf '%s' "$SB_SERVER_NAME"; return 0; fi
     local state="$SB_OUT_DIR/../share-state/server-name"
     if [[ -s "$state" ]]; then printf '%s' "$(cat "$state")"; return 0; fi
-    local flag h
-    flag=$(sb_flag_emoji); h=$(_sb_hostname)
-    if [[ -n "$h" ]]; then printf '%s' "${flag:+${flag} }$h"; return 0; fi
+    local flag
+    flag=$(sb_flag_emoji)
+    printf '%s' "${flag:+${flag} }SB"
     local a="${SB_SERVER_ADDR:-}"; [[ -n "$a" ]] && printf '%s' "$a"
 }
 
