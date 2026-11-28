@@ -723,6 +723,16 @@ for f in sorted(glob.glob(os.path.join(ndir,"node-*.json"))):
     for o in j.get("outbounds",[]):
         if o.get("tag") in seen: continue
         seen.add(o.get("tag")); obs.append(o)
+# ---- sing-box 1.14.6+: 规则引用的出站必须显式存在 ----
+# 下面 route.rules 里有 {"ip_is_private": True, "outbound": "direct"},
+# 但节点出站里没有 tag=direct。旧内核(<=1.14.3)不校验 / 会自动补隐式
+# direct; 1.14.6+ 启动时校验, 直接 FATAL:
+#   initialize router: rule[N]: outbound not found: direct
+# (客户端 App 一旦更新内核, 所有分享出去的 /tun 配置都会起不来)
+# 所以在聚合出站里补一个真正的 direct 出站。
+if not any(o.get("tag") == "direct" for o in obs):
+    obs.insert(0, {"type": "direct", "tag": "direct"})
+    seen.add("direct")
 htags=set(o["detour"] for o in obs if o.get("detour"))
 tags=[o["tag"] for o in obs if o.get("type")!="direct" and o["tag"] not in htags]
 tags=tags or [o["tag"] for o in obs]
