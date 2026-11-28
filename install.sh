@@ -342,7 +342,11 @@ EOF
     fi
     if [[ -d /run/systemd/system ]]; then
         info "正在启动服务..."
-        if systemctl start sing-box && sleep 1 && systemctl is-active sing-box >/dev/null; then
+        # 用 restart 而不是 start: 老机器上可能已有一个 sing-box 在跑
+        # (比如更早的安装指向 /etc/sing-box)。此时 start 是空操作,
+        # is-active 依旧为 true, 安装器会误报"服务启动", 但实际运行的
+        # 还是旧进程 + 旧配置 —— 新配置里的端口一个都没监听。
+        if systemctl restart sing-box && sleep 1 && systemctl is-active sing-box >/dev/null; then
             ok "服务启动"
         else die "sing-box.service 启动失败"; fi
         # ---- 分享服务: 已迁到公共基础服务, 不再有 SB 自己的端口 ----

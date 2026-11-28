@@ -114,6 +114,15 @@ def load_config(confdir, with_tun=False):
     if not merged.get("outbounds"):
         raise ValueError("no outbounds")
 
+    # 兼容 sing-box 1.14.6+: 路由规则里引用的出站必须显式存在。
+    # 规则里有 {"ip_is_private": True, "outbound": "direct"}, 而 conf/ 的
+    # 90-outbounds.json 可能没有 direct 出站 (旧版 regen_selector 生成的)。
+    # 1.14.6 之前不校验或有隐式 direct 兜底, 1.14.6+ 直接 FATAL:
+    #   initialize router: rule[N]: outbound not found: direct
+    # 已装机的老版本配置也要能发出去, 所以在这一层再兜一次底。
+    if not any(o.get("tag") == "direct" for o in merged["outbounds"]):
+        merged["outbounds"].insert(0, {"type": "direct", "tag": "direct"})
+
     if with_tun:
         merged["inbounds"] = [dict(TUN_INBOUND)]
         route = merged.setdefault("route", {})
