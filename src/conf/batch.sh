@@ -501,6 +501,41 @@ batch_main() {
     fi
     export SB_BATCH_CDN_TRANSPORTS
 
+    # --- 功能选项 C: CDN ECH (仅 CDN 节点) ---
+    # CDN 模式下 TLS 在 Cloudflare 边缘终结, ECHConfigList 由 Cloudflare 发布,
+    # 客户端从 DNS 的 HTTPS(65) 记录里自取 —— 源站 sing-box 不需要任何 ECH
+    # 材料, 所以这一项只影响客户端产物 (mihomo 的 ech-opts / sing-box 的
+    # tls.ech 是同一套机制, 两种客户端都支持)。
+    # 批量流程之前完全没有这一步: sb_ask_ech 在 SB_BATCH 下直接 return, 于是
+    # "全协议一键生成"出来的 CDN 节点全都没有 ECH, 只有单节点建节点才会问。
+    local SB_BATCH_ECH=0
+    if (( SB_BATCH_CDN )); then
+        if [[ -n "${SB_BATCH_QUICK:-}" ]]; then
+            # 非交互模式不擅自改行为: 只有预置方案点名要 ECH 才开
+            [[ "${SB_PRESET_ECH:-0}" == "1" ]] && SB_BATCH_ECH=1
+        else
+            local ech_ok=0 edef ec=""
+            sb_ech_dns_published "$SB_BATCH_CDN_DOMAIN" >/dev/null 2>&1 && ech_ok=1
+            edef=1; (( ech_ok )) && edef=2
+            echo >&2
+            echo -e "${CYAN}⑤ ECH (加密 ClientHello) —— 仅 CDN 节点${RESET}" >&2
+            echo -e "   ${MAGENTA}Cloudflare 发布 ECHConfigList, 客户端从 DNS 的 HTTPS(65) 记录自取${RESET}" >&2
+            echo -e "   ${MAGENTA}源站不需要任何 ECH 配置, 只影响客户端产物${RESET}" >&2
+            if (( ech_ok )); then
+                echo -e "   ${GREEN}检测到 $SB_BATCH_CDN_DOMAIN 已发布 ECH 记录${RESET}" >&2
+            else
+                echo -e "   ${YELLOW}未检测到 $SB_BATCH_CDN_DOMAIN 发布 ECH 记录 —— 开启后客户端可能连不上${RESET}" >&2
+            fi
+            echo -e "   ${GREEN}1)${RESET} 关闭   ${GREEN}2)${RESET} 开启 (推荐; mihomo / sing-box 都支持)" >&2
+            read -r -p "    请选择 [1-2, 回车=${edef}]: " ec 2>/dev/null || ec=""
+            ec=$(clean_input "${ec:-}")
+            [[ -z "$ec" ]] && ec=$edef
+            [[ "$ec" == "2" ]] && SB_BATCH_ECH=1 || SB_BATCH_ECH=0
+        fi
+    fi
+    export SB_BATCH_ECH
+    (( SB_BATCH_ECH )) && print_ok "CDN 节点将启用 ECH (query_server_name=$SB_BATCH_CDN_DOMAIN)"
+
     rm -f "$SB_OUT_DIR/.batch-used" "$SB_OUT_DIR/.batch-port"
 
     # --- 覆盖模式: 跳过已有 (幂等) / 覆盖全部 (先删后建) ---
@@ -558,6 +593,7 @@ batch_main() {
         fi
         SB_BATCH=1 SB_NO_RELOAD=1 \
           SB_BATCH_CDN="${SB_BATCH_CDN:-0}" SB_BATCH_CDN_DOMAIN="${SB_BATCH_CDN_DOMAIN:-}" \
+          SB_BATCH_ECH="${SB_BATCH_ECH:-0}" \
           SB_LISTEN_ADDR="$SB_LISTEN_ADDR" SB_SERVER_ADDR="$SB_SERVER_ADDR" \
           SB_BATCH_CERT="$SB_BATCH_CERT" SB_BATCH_CERT_CRT="$SB_BATCH_CERT_CRT" \
           SB_BATCH_CERT_KEY="$SB_BATCH_CERT_KEY" SB_BATCH_CERT_DOMAIN="$SB_BATCH_CERT_DOMAIN" \
@@ -636,6 +672,7 @@ batch_main() {
                 fi
                 SB_BATCH=1 SB_NO_RELOAD=1 \
                   SB_BATCH_CDN=1 SB_BATCH_CDN_DOMAIN="$SB_BATCH_CDN_DOMAIN" \
+                  SB_BATCH_ECH="${SB_BATCH_ECH:-0}" \
                   SB_BATCH_CDN_TRANSPORTS="" \
                   SB_LISTEN_ADDR="$SB_LISTEN_ADDR" SB_SERVER_ADDR="$SB_SERVER_ADDR" \
                   SB_BATCH_CERT="$SB_BATCH_CERT" SB_BATCH_CERT_CRT="$SB_BATCH_CERT_CRT" \
