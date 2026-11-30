@@ -1142,10 +1142,15 @@ sb_ask_ech() { # <域名> <ACCESS_MODE>
     if [[ -n "${SB_BATCH:-}" ]]; then
         [[ "${SB_BATCH_ECH:-0}" == "1" ]] || return 0
         if [[ "$mode" == "direct" ]]; then
-            sb_ech_generate "$domain" && { SB_ECH_ON=1; SB_ECH_MODE="direct"; } || SB_ECH_ON=0
-        else
-            SB_ECH_ON=1; SB_ECH_MODE="cdn"
+            # 批量下不启用直连(内核) ECH: 客户端必须内联 ECHConfigList PEM,
+            # 只有 sing-box 客户端认, mihomo/Clash 全部不行 —— 批量是"给所有人的
+            # 一把梭", 不能默认塞一个换个客户端就废的选项。
+            # 直连 ECH 仍然只能在单节点建节点时手动开。
+            return 0
         fi
+        # CDN 模式: ECHConfigList 由 Cloudflare 发布, 客户端从 DNS 自取,
+        # 源站不需要任何材料 —— 批量默认开是安全的。
+        SB_ECH_ON=1; SB_ECH_MODE="cdn"
         return 0
     fi
 
