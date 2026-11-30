@@ -20,16 +20,20 @@ add_config() {
         armv7l|armv8l) best="2022-blake3-chacha20-poly1305" ;;
         *) best="2022-blake3-aes-128-gcm" ;;
     esac
-    read -r -p "方法 [1=AES-128 (x86默认), 2=AES-256 (更安全 43字符), 3=ChaCha20 (ARM 推荐), 4=AES-192, 回车=自动 ($best)] : " mc
+    # 方法枚举只能是 sing-box 内核真实存在的三件套 —— SS2022 只有
+    # aes-128-gcm / aes-256-gcm / chacha20-poly1305 (option/shadowsocks.go:6,
+    # 真正的校验在 sing-shadowsocks2/shadowaead_2022/method.go 的 MethodList)。
+    # 这里原来还有 4) 2022-blake3-aes-192-gcm: 内核**没有**这个算法,
+    # 选了它 write_config 会成功、sb_check 必然失败 -> 配置被 rm, 节点永远建不出来
+    # (实测: `initialize inbound[0]: unsupported method: 2022-blake3-aes-192-gcm`)。
+    read -r -p "方法 [1=AES-128 (x86默认), 2=AES-256 (更安全 43字符), 3=ChaCha20 (ARM 推荐), 回车=自动 ($best)] : " mc
     mc=$(clean_input "$mc"); [[ -z "$mc" ]] && mc=auto
     case "$mc" in
         1) method="2022-blake3-aes-128-gcm"; key=$(safe_read "PSK (base64, 16字节 => 22字符)" "$(openssl rand -base64 16 | tr -d '\n')") ;;
         2) method="2022-blake3-aes-256-gcm"; key=$(safe_read "PSK (base64, 32字节 => 43字符)" "$(openssl rand -base64 32 | tr -d '\n')") ;;
         3) method="2022-blake3-chacha20-poly1305"; key=$(safe_read "PSK (base64, 32字节 => 43字符)" "$(openssl rand -base64 32 | tr -d '\n')") ;;
-        4) method="2022-blake3-aes-192-gcm"; key=$(safe_read "PSK (base64, 24字节 => 32字符)" "$(openssl rand -base64 24 | tr -d '\n')") ;;
         *) method="$best"
            if [[ "$method" == *aes-128* ]]; then key=$(openssl rand -base64 16 | tr -d '\n')
-           elif [[ "$method" == *aes-192* ]]; then key=$(openssl rand -base64 24 | tr -d '\n')
            else key=$(openssl rand -base64 32 | tr -d '\n'); fi ;;
     esac
 
@@ -62,7 +66,13 @@ EOF
     local server_ip; server_ip=$(ask_server_addr)
     # 节点名前缀: 紧跟地址选择问一次, 全部协议统一入口
     sb_ask_server_name_hook
-    sb_ask_multiplex shadowsocks client; local mux_json=$(sb_mux_json_client)
+    # multiplex **只问一次** (上面那次 server 侧), 客户端这边按同一组 SB_MUX_*
+    # 渲染。原来这里又调了一次 sb_ask_multiplex ... client —— 它会把 SB_MUX_*
+    # 全部重置再问一遍, 于是"服务端开、客户端关"(或反之)完全可能发生:
+    # 客户端开 mux 而服务端没开时, 首个连接的目标是 mux.Destination, 普通 router
+    # 无法路由 -> 节点连不上 (服务端开/客户端关反而是安全的)。
+    # vless/vmess/trojan 一直是"问一次, 两侧按同一决定渲染", 这里对齐。
+    local mux_json=$(sb_mux_json_client)
     local mux_sep=""
     [[ -n "$mux_json" ]] && mux_sep=",
       $mux_json"

@@ -267,6 +267,18 @@ add_config() {
     local ech_sep=""; [[ -n "$ech_srv" ]] && ech_sep=", $ech_srv"
 
     local json
+    # ---- 服务端 up_mbps / down_mbps 的方向 ----
+    # 这两个键在**入站**上是"服务端发送 / 服务端接收", 不是"客户端上行/下行":
+    #   protocol/hysteria2/inbound.go:187-188
+    #     SendBPS:    options.UpMbps   -> 服务端发出 = **客户端下载**
+    #     ReceiveBPS: options.DownMbps -> 服务端接收 = **客户端上传**
+    # 所以两侧写同一对数字时, 用户选的"下行 200"实际被服务端发送速率 60 卡死。
+    # 本仓库 mux 的 brutal 早就踩过同一个坑并做对了 (lib.sh 的 sb_mux_json_server
+    # 注释: "服务端的 up/down 要与客户端对调"), 这里与它保持一致:
+    #   服务端 up_mbps   = 客户端 down (用户选的下行)
+    #   服务端 down_mbps = 客户端 up   (用户选的上行)
+    # 客户端产物不动 —— 客户端仍然声明用户选的那两个数字 (protocol/hysteria2/
+    # outbound.go:144-145 的方向才是"客户端发送=up / 客户端接收=down")。
     json=$(cat <<EOF
 {
   "inbounds": [
@@ -276,8 +288,8 @@ add_config() {
       "listen": "$listen_ip",
       "listen_port": $listen_port,
       "users": [ { "name": "user", "password": "$auth" } ],
-      "up_mbps": $hy2_up,
-      "down_mbps": $hy2_dn,
+      "up_mbps": $hy2_dn,
+      "down_mbps": $hy2_up,
       "obfs": { "type": "salamander", "password": "$mask" },
       "tls": { "enabled": true, "alpn": ["h3"], $cert_paths_line$ech_sep }
     }
@@ -289,6 +301,11 @@ EOF
     if [[ "$mask" == "none" ]]; then
         json=$(echo "$json" | jq 'del(.inbounds[0].obfs)')
     fi
+    # hysteria2 是 QUIC/UDP 协议: 监听 "::" 时回包源地址由路由表决定, 多 IPv6
+    # 地址的机器上握手必超时 (TCP 不受影响)。按 sb_quic_listen_plan 展开成
+    # "具体 IPv6 inbound" + 同端口 "0.0.0.0 inbound(-v4)" —— 线上 hysteria2-01.json
+    # 就是这个形状 (SB-09); 没有可用 IPv6 的机器仍是单条 0.0.0.0。
+    json=$(sb_quic_expand_inbounds "$json" "$listen_ip" "$tag" "${server_ip:-}")
 
     backup_config config
     write_config "$file" "$json" || return 1

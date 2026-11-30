@@ -117,6 +117,41 @@ def check_uuid(u, ctx):
     return u.lower()
 
 
+def parse_server_ports(raw):
+    """端口跳跃列表 -> 内核要的 ["起:止"] 字符串数组。
+
+    ★ 这是 hysteria2 端口跳跃的**唯一实现**, 客户端侧
+      src/client/to_sb.py 里的 _parse_server_ports 是它的镜像 (两套面板各自
+      独立部署, 不能互相 import), 两边语义必须一致:
+      test/check_share_links.sh 的 D4/D6 会用同一条链接跑两个导入器比对。
+    内核侧: option/hysteria2.go:210 ServerPorts badoption.Listable[string],
+    元素是 "start:end" (上游 test/hysteria2_test.go:49 = F.ToString(port, ":", port))。
+    写成数字数组 = `cannot unmarshal number into Go value of type string`,
+    一条坏链接直接废掉整份客户端配置。
+    链接里的三种写法都收: "30000-31000" (本仓库 hysteria2.sh 的 mport)、
+    "30000:31000"、"30000,31001" (裸端口 -> "30000:30000")。
+    非法项 -> UriError (绝不产出半残配置)。
+    """
+    out = []
+    for chunk in str(raw or "").split(","):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        lo, sep, hi = chunk.partition("-")
+        if not sep:
+            lo, sep, hi = chunk.partition(":")
+        lo, hi = lo.strip(), (hi.strip() if sep else "")
+        if not lo.isdigit() or (sep and hi and not hi.isdigit()):
+            raise UriError("server_ports 端口范围非法: %r (要 \"起-止\" / \"起:止\" / 单端口)" % chunk)
+        if sep and not hi:
+            raise UriError("server_ports 端口范围非法: %r (缺少结束端口)" % chunk)
+        lo_n, hi_n = int(lo), int(hi or lo)
+        if not (1 <= lo_n <= 65535 and 1 <= hi_n <= 65535):
+            raise UriError("server_ports 端口超出范围 1-65535: %r" % chunk)
+        out.append("%s:%s" % (lo_n, hi_n))
+    return out
+
+
 def split_hostport(s, ctx):
     """拆 host:port, 支持 [IPv6]:port / 裸 IPv6 / host:port / host
     注意: SIP002 会在端口后带路径 (host:443/?plugin=..), 在这里一并丢弃"""
@@ -206,11 +241,19 @@ def build_transport(net, host, path, service_name, ctx):
             t["headers"] = {"Host": host}
         return t
     if net == "grpc":
+        # gRPC 的 service_name 是**独立参数**, 不是 Host 头:
+        #   * 链接里叫 serviceName / service_name (v2rayN / Xray 约定);
+        #   * 老链接、以及一些客户端把服务名塞在 path 里 —— 只作兜底。
+        # host 在 gRPC 里没有位置 (Host 头只属于 ws/http), 原来拿 host 当
+        # service_name, 于是 `host=example.com&serviceName=my-svc` 的链接会
+        # 生成 service_name=example.com: 服务端匹配不到 handler, 必然断开,
+        # 而客户端不报错。查询串里又带 host 又带 serviceName 是最常见的形态。
         t = {"type": "grpc"}
-        if host:
-            t["service_name"] = host
-        if path:
-            t["service_name"] = path
+        sn = str(service_name or "").strip()
+        if not sn:
+            sn = str(path or "").strip()
+        if sn:
+            t["service_name"] = sn
         return t
     if net == "http":
         t = {"type": "http"}
@@ -341,7 +384,10 @@ def parse_vmess(uri, name):
     net = (d.get("net") or "").strip()
     host_hdr = (d.get("host") or "").strip()
     path = (d.get("path") or "").strip()
-    t = build_transport(net, host_hdr, path, None, ctx)
+    # service_name 独立取: serviceName / service_name (JSON 形态两种都有人写),
+    # path 只在两者都没有时兜底 (老链接把服务名写在 path 里)。
+    sn = d.get("serviceName") or d.get("service_name") or ""
+    t = build_transport(net, host_hdr, path, sn, ctx)
     if t:
         ob["transport"] = t
 
@@ -402,7 +448,10 @@ def parse_vless(uri, name):
             raise UriError("flow=%s 需要同时启用 TLS/REALITY" % flow)
         ob["flow"] = flow
 
-    t = build_transport(q1(query, "type"), q1(query, "host"), q1(query, "path"), None, ctx)
+    # service_name 优先取 serviceName/service_name, path 仅兜底 ——
+    # 绝不拿 host 当服务名 (host 只用于 ws/http 的 Host 头)。
+    t = build_transport(q1(query, "type"), q1(query, "host"), q1(query, "path"),
+                        q1(query, "serviceName") or q1(query, "service_name"), ctx)
     if t:
         ob["transport"] = t
 
@@ -437,7 +486,10 @@ def parse_trojan(uri, name):
     alpn = q1(query, "alpn")
     fp = q1(query, "fp") or q1(query, "fingerprint")
     ob["tls"] = build_tls(sni, truthy(q1(query, "allowInsecure")) or truthy(q1(query, "insecure")), alpn, fp)
-    t = build_transport(q1(query, "type"), q1(query, "host"), q1(query, "path"), None, ctx)
+    # service_name 优先取 serviceName/service_name, path 仅兜底 ——
+    # 绝不拿 host 当服务名 (host 只用于 ws/http 的 Host 头)。
+    t = build_transport(q1(query, "type"), q1(query, "host"), q1(query, "path"),
+                        q1(query, "serviceName") or q1(query, "service_name"), ctx)
     if t:
         ob["transport"] = t
 
@@ -508,12 +560,18 @@ def parse_hysteria2(uri, name):
                 raise UriError("%s 不是数字: %r" % (label, val))
             ob[label] = int(val)
 
+    # 端口跳跃 (mport / server_ports): 链接里写 "起-止", 内核要 ["起:止"] 字符串。
+    # 原来这里是 "按逗号切 + check_port(每一项)" —— 本仓库自己的
+    # mport=30000-31000 直接被判 "端口不是数字: '30000-31000'" 拒收 (整条链接导
+    # 不进来), 而逗号列表会留下数字形态的字符串并保留 server_port。
+    # 与客户端侧 to_sb.py 对齐: 解析出真范围 -> 只留 server_ports, 丢掉 server_port
+    # (两者并存时以跳跃表为准; 没有范围时保持原来的单一端口)。
     ports = q1(query, "mport") or q1(query, "server_ports")
     if ports:
-        sp = [x for x in ports.split(",") if x]
-        for x in sp:
-            check_port(x, "server_ports")
-        ob["server_ports"] = sp
+        sp = parse_server_ports(ports)
+        if sp:
+            ob["server_ports"] = sp
+            ob.pop("server_port", None)
 
     preview = [
         ["密码", mask(password)],

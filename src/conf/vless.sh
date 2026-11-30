@@ -235,7 +235,11 @@ EOF
         link="vless://$uuid@$server_ip:$listen_port?encryption=none&security=reality&sni=$CERT_DOMAIN&fp=$utls_fp&pbk=$REAL_PUB&sid=$REAL_SID$link_params$flow_link$fr_link#$(sb_tag_display "$tag")"
     else
         tls_cli="\"enabled\": true, \"server_name\": \"$CERT_DOMAIN\", \"insecure\": $( [[ "$CERT_TRUSTED" == "true" ]] && echo false || echo true ), \"utls\": { \"enabled\": true, \"fingerprint\": \"$utls_fp\" }${ech_cli:+, $ech_cli}${frag_cli:+, $frag_cli}"
-        link="vless://$uuid@$server_ip:$listen_port?encryption=none&security=tls&sni=$CERT_DOMAIN$link_params$mux_link$ech_link$fr_link#$(sb_tag_display "$tag")"
+        # flow 在两条分支里都要带上: 客户端 JSON 的 $flow_cli 是无条件加的,
+        # 而链接只有 reality 分支写了 $flow_link —— TLS 分支一旦有 flow
+        # (预置方案 / 已设 FLOW), 链接就把 Vision 丢了, 导入方拿到的节点与
+        # 本机 JSON 产物不一致。
+        link="vless://$uuid@$server_ip:$listen_port?encryption=none&security=tls&sni=$CERT_DOMAIN$link_params$flow_link$mux_link$ech_link$fr_link#$(sb_tag_display "$tag")"
     fi
     cat > "$SB_OUT_DIR/sb_client-$tag.json" <<EOF
 {

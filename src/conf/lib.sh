@@ -155,16 +155,26 @@ SB_TUNNEL_IFACE_RE='^(warp|wg[0-9]*|tun[0-9]*|tap[0-9]*|utun[0-9]*|tailscale|ts[
 # 返回的是 WARP 地址 (2606:4700:...) —— 客户端拿去直连必然失败。
 # 外部 API 只在没有隧道、且用户明确要"出口 IP"时才作为最后的兜底。
 sb_real_ipv6() {
-    local dev
-    # -6 -o addr show scope global: 全局单播地址
-    # 第二列是接口名, 第四列是 地址/前缀
-    while read -r dev _ _ cidr _; do
+    local line dev cidr
+    local -a lines=()
+    # 不能用 `while read ... done < <(ip -6 ...)`: 批量模式 (SB_BATCH=1) 下
+    # lib.sh 把 bash 的 read 换成了"永不失败的空读"注入实现, 那种循环会一直
+    # 空转 (最终被 32 次空读取的保护打断) —— 结果是 **IPv6 探测在批量里永远
+    # 返回空**, 日志里恒为"未检测到 IPv6", hy2/tuic 的双栈 inbound 也就永远
+    # 生成不出来。改用 mapfile (内建, 不经过 read 函数) 再按字段切。
+    mapfile -t lines < <(ip -6 -o addr show scope global 2>/dev/null)
+    for line in "${lines[@]}"; do
+        # `ip -o` 的行: "17: eth0    inet6 2001:db8::1/64 scope global ..."
+        # 第 1 列是 "17:" (接口序号+冒号), **第 2 列才是接口名**, 第 4 列是地址。
+        # 原来按"第 1 列是接口名"判断隧道接口, 永远匹配不到 (映射错位)。
+        dev=$(printf '%s\n' "$line" | awk '{print $2}')
+        cidr=$(printf '%s\n' "$line" | awk '{print $4}')
         [[ -z "$dev" || -z "$cidr" ]] && continue
         [[ "$dev" =~ $SB_TUNNEL_IFACE_RE ]] && continue
         case "$cidr" in
-            *:*/*) echo "${cidr%%/*}"; return 0 ;;
+            *:*/*) printf '%s' "${cidr%%/*}"; return 0 ;;
         esac
-    done < <(ip -6 -o addr show scope global 2>/dev/null)
+    done
     return 1
 }
 
@@ -303,6 +313,102 @@ sb_listen_addr_hint() {
     elif [[ "$(cat /proc/sys/net/ipv6/bindv6only 2>/dev/null || echo 0)" == "1" ]]; then
         print_warn "net.ipv6.bindv6only=1, 监听 :: 只收 IPv6, IPv4 会连不上"
     fi
+}
+
+# ---------- UDP/QUIC 的监听地址方案 (hysteria2 / tuic) ----------
+#
+# 为什么 UDP/QUIC 不能像 TCP 那样统一监听 "::":
+#   TCP inbound 的每条连接是独立 socket, 回包源地址必然等于客户端拨的那个;
+#   UDP/QUIC 是**一个** socket 收所有包, 回包源地址由**路由表**选 —— 机器上
+#   有多个 IPv6 地址 (HE 隧道 + 原生地址) 时, 它往往不是客户端拨的那个。
+#   QUIC 客户端会校验回包源地址, 不匹配的包直接丢, 表现就是握手超时/TLS 超时
+#   (TCP 完全不受影响, 所以这个坑只在 hy2/tuic 上出现)。
+#
+# 配置层面的正解就是线上 hysteria2-01.json 的形状 (SB-09):
+#   inbound A: listen = <本机具体 IPv6>   (主 tag)
+#   inbound B: listen = 0.0.0.0           (同端口, tag 加 -v4)
+# 不用 ::, 回包源地址就只能是客户端拨的那个。
+#
+# stdout: 一行一个 "<tag后缀>|<listen>", 第一行是主 inbound (后缀为空)。
+#   IPv6 可用 + 请求 "::"  -> "|<具体v6>" 与 "-v4|0.0.0.0"
+#   无 IPv6 / 显式给了具体地址 -> "|<原地址>" (IPv4-only 机器只有 0.0.0.0 一条)
+# 该 IPv6 是否"在本机、全局、且长期有效"。
+#   · 必须在本机: 绑一个不存在的地址会让 sing-box 直接 bind 失败, 整个实例起不来;
+#   · 必须长期有效 (valid_lft=forever): 临时/轮换地址到期后绑定失效,
+#     同样会让**整个实例**起不来 —— 那种机器宁可绑 ::
+#     (配合路由源地址钉扎), 也不要写死一个会消失的地址。
+sb_addr6_is_stable() { # <ipv6> -> 0/1
+    local want="${1:-}" line lft
+    [[ -n "$want" ]] || return 1
+    while IFS= read -r line; do
+        case "$line" in
+            *" $want/"*)
+                lft="${line##*valid_lft }"
+                lft="${lft%% *}"
+                [[ "$lft" == "forever" ]] && return 0
+                return 1 ;;
+        esac
+    done < <(ip -6 -o addr show scope global 2>/dev/null)
+    return 1
+}
+
+sb_quic_listen_plan() { # <请求的 listen> [首选(写给客户端的)地址] -> stdout
+    local want="${1:-}" prefer="${2:-}" a6
+    case "$want" in
+        ""|"::") ;;
+        # 调用方显式指定了具体地址 (0.0.0.0 / 127.0.0.1 / 某个 IP) -> 完全照办
+        *) printf '|%s' "$want"; return 0 ;;
+    esac
+    # 绑定地址**必须等于**写给客户端的那个地址, 否则客户端拨 A、服务端绑 B,
+    # 表现就是"配置全对但连不上"。所以优先用调用方传进来的 server_ip;
+    # 它不在本机/不是长期有效时, 才退回探测到的第一个 IPv6。
+    a6=""
+    if [[ "$prefer" == *:* ]] && sb_addr6_is_stable "$prefer"; then
+        a6="$prefer"
+    else
+        a6=$(sb_addr6 2>/dev/null)
+        if [[ -n "$a6" ]] && ! sb_addr6_is_stable "$a6"; then
+            # 临时地址: 写死绑定会在地址轮换后让**整个实例**起不来 (bind 失败),
+            # 比"回包源地址可能不对"更糟。这里退回通配 ::, 保证实例永远能起来;
+            # 源地址问题用钉扎路由解决 (脚本生成的提示里会说明)。
+            print_warn "IPv6 $a6 是临时地址 (valid_lft 非 forever) —— 绑定退回 ::," \
+                       "避免地址轮换后实例 bind 失败; 建议同时钉扎 IPv6 默认路由源地址" >&2
+            printf '|::'
+            printf '\n-v4|0.0.0.0'
+            return 0
+        fi
+    fi
+    # 没有可用(稳定) IPv6: 单条 0.0.0.0 (IPv4-only 机器保持原样可用)
+    [[ -n "$a6" ]] || { printf '|0.0.0.0'; return 0; }
+    printf '|%s\n-v4|0.0.0.0' "$a6"
+}
+
+# 把"单 inbound"的整份 JSON 按上面的方案展开成 1~2 个 inbound。
+# 幂等: 结果整份重算, 且复制前先按 tag 去重 —— 重复执行不会长出第三个 inbound,
+#       已有的单 inbound 老配置也不会被改动 (本函数只处理刚渲染出来的那份)。
+sb_quic_expand_inbounds() { # <json> <请求的 listen> <tag> [首选地址] -> stdout
+    local json="$1" want="$2" tag="$3" prefer="${4:-}" plan l1="" l2="" s2="-v4"
+    plan=$(sb_quic_listen_plan "$want" "$prefer")
+    # 用参数展开拆行, **不要** `while read` —— 批量模式下 lib.sh 把 bash 的
+    # read 换成了"永远返回 0 的空读"实现 (SB_BATCH 的答案注入), 任何
+    # `while read ... <<<` / `done < <(...)` 在那套覆盖下都是死循环
+    # (会被 32 次空读取的保护打断, 并留下空 JSON)。这里只处理 1~2 行, 直接切。
+    l1="${plan%%$'\n'*}"
+    [[ "$plan" == *$'\n'* ]] && l2="${plan#*$'\n'}"
+    l1="${l1#*|}"
+    if [[ -n "$l2" ]]; then
+        s2="${l2%%|*}"; l2="${l2#*|}"
+        [[ -n "$s2" ]] || s2="-v4"
+    fi
+    [[ -n "$l1" ]] || l1="${want:-0.0.0.0}"
+    print_info "UDP 监听地址: $l1${l2:+ + $l2} (QUIC 不绑 ::, 避免回包源地址被路由表改写)" >&2
+    printf '%s' "$json" | jq \
+        --arg l1 "$l1" --arg l2 "$l2" --arg t2 "${tag}${s2}" '
+        .inbounds[0].listen = $l1
+        | if $l2 != ""
+             and ([ .inbounds[] | select(.tag == $t2) ] | length) == 0
+          then .inbounds += [ (.inbounds[0] | .listen = $l2 | .tag = $t2) ]
+          else . end'
 }
 
 # ---------- 对外地址选择 (写进客户端产物) ----------
@@ -2208,6 +2314,38 @@ sb_check() { # 整目录校验，exit 0/1；错误输出到 stderr
         return 1
     }
     print_ok "sing-box check 通过 (全部配置合并合法)"
+    # 客户端产物也必须过同一颗内核的闸门。
+    # 以前 sb_check 只看 $SB_CONFIG_DIR —— 于是 out/sb_client-*.json 里的
+    # 枚举拼错 (tuic congestion_control)、server_ports 类型错、缺 tls 段
+    # 全部没人管, 静默进聚合配置/订阅, 到端上才炸 (审计 SB-10)。
+    sb_check_client_artifacts || return 1
+    return 0
+}
+
+# 客户端产物校验: out/ 下每个 sb_client-*.json 都用**同一个** $SB_BIN 载入一次。
+# 每个产物本身就是完整的 {"outbounds":[...]}, 所以 `check -c <file>` 即可;
+# 失败必须**明说文件名 + 内核原话**并返回非 0 (不能让坏节点静默进订阅)。
+sb_check_client_artifacts() {
+    local f out bad=0 n=0
+    [[ -x "$SB_BIN" ]] || return 0
+    [[ -d "$SB_OUT_DIR" ]] || return 0
+    shopt -s nullglob
+    for f in "$SB_OUT_DIR"/sb_client-*.json; do
+        [[ -f "$f" ]] || continue
+        n=$(( n + 1 ))
+        if ! out=$("$SB_BIN" check -D "$SB_ROOT" -c "$f" 2>&1); then
+            bad=$(( bad + 1 ))
+            print_error "客户端产物不合法: $(basename "$f")"
+            printf '%s\n' "$out" | tail -5 | sed 's/^/    /' >&2
+        fi
+    done
+    shopt -u nullglob
+    (( n > 0 )) || return 0
+    if (( bad > 0 )); then
+        print_error "客户端产物 $bad/$n 个不合法 —— 它们会被打进 sb_client-all.json / 订阅, 客户端导入即失效"
+        return 1
+    fi
+    print_ok "客户端产物校验通过 ($n 个, sing-box check)"
     return 0
 }
 
@@ -2451,11 +2589,16 @@ backup_config() { # backup_config config|kernel|all
   # 下发已经不存在的节点, 客户端导入后多出连不上的假节点。
   # 实测: trojan03 删掉很久了, 聚合里仍有它的条目。
   sb_regen_aggregate() {
+      # 客户端产物闸门放在这里: 每个协议的 add_config 末尾都会调本函数,
+      # 而 sb_check 是在写客户端产物**之前**跑的 —— 光靠 sb_check 会漏掉
+      # 刚刚落盘的那份产物。这里不阻断聚合 (仍生成), 但失败必须喊出来。
+      sb_check_client_artifacts >&2 || print_error "聚合/订阅仍会生成, 但上面这些客户端产物导入后必然失效, 请先修"
       # SELF_DIR 由 sing-box.sh 定义; 协议脚本单独执行时为空, 所以这里从
       # lib.sh 自身位置反推 —— 否则 [[ -f "/conf/share.sh" ]] 直接假, 静默跳过。
       local d; d="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
       [[ -f "$d/share.sh" ]] || return 0
       bash "$d/share.sh" regen-aggregate >/dev/null 2>&1 || return 0
+      return 0
   }
   
   # 删节点后同步 nginx —— 否则站点配置里留着指向已删端口的 location,

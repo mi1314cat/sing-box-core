@@ -559,6 +559,11 @@ batch_main() {
             SB_OVERWRITE=1
         else
             echo >&2
+            # oc 必须先初始化: 快速模式 (SB_BATCH_QUICK) 跳过下面的 read, 而
+            # batch.sh 顶部是 `set -u`, 于是 `clean_input "$oc"` 在"重跑且已存在
+            # 协议"时直接 `oc: unbound variable` 把整个批处理打死
+            # (第一次生成不会触发 —— 首次没有 existing, 根本走不到这里)。
+            local oc=1
             if [[ -z "${SB_BATCH_QUICK:-}" ]]; then
                 read -r -p "如何处理? 1) 跳过已有 (幂等)  2) 覆盖全部 [默认 1]: " oc
             fi

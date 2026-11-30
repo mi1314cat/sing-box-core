@@ -144,6 +144,42 @@ def _as_list(v):
     return [x.strip() for x in str(v).split(",") if x.strip()]
 
 
+def _parse_server_ports(raw):
+    """端口跳跃 -> 内核要的 ["起:止"] **字符串**数组 (本文件唯一实现)。
+
+    ★ 镜像: 服务端面板的 src/conf/outbound_uri.py::parse_server_ports 是
+      同一套语义的第二份实现 (两套面板各自独立部署, 不能互相 import)。
+      两边不许漂移 —— tools/check_share_links.sh 的 D4/D6 用同一条链接跑两个
+      导入器比对结果。
+
+    内核侧: option/hysteria2.go:210 ServerPorts badoption.Listable[string],
+    元素形态 "start:end" (上游 test/hysteria2_test.go:49 = F.ToString(port,":",port))。
+      * 数字数组 -> `cannot unmarshal number into Go ... type string` -> 整份
+        客户端配置作废 (一条坏链接废掉全部节点);
+      * 只有 server_ports 没有 server_port 是完全合法的 (实测 check 通过)。
+    写法都收: "起-止" (本仓库 hysteria2.sh 的 mport / mihomo 的 ports)、
+    "起:止"、裸端口 ("30000" -> "30000:30000")。
+    解析不出的片段**跳过**, 不抛异常 (一条脏字段不该拖垮整条链接)。
+    """
+    if isinstance(raw, (list, tuple)):
+        raw = ",".join(str(x) for x in raw)
+    out = []
+    for chunk in str(raw or "").split(","):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        lo, sep, hi = chunk.partition("-")
+        if not sep:
+            lo, sep, hi = chunk.partition(":")
+        lo, hi = lo.strip(), (hi.strip() if sep else "")
+        if not lo.isdigit() or (sep and hi and not hi.isdigit()):
+            continue
+        if sep and not hi:
+            continue
+        out.append("%s:%s" % (lo, hi or lo))
+    return out
+
+
 # --------------------------------------------------------------------------
 # 转换器的"表达能力"（**不是**内核能力 —— 内核能力只由 compat 出结论）
 # --------------------------------------------------------------------------
@@ -358,6 +394,15 @@ def clash_to_outbound(d, prefix=""):
             if d.get("obfs-password") else None
         if ob.get("obfs") is None:
             ob.pop("obfs", None)
+        # 端口跳跃: mihomo 写 `ports` (字符串 "起-止", 多个用逗号), sing-box 要
+        # server_ports (["起:止"] 字符串)。原来这里**整个丢掉** —— M→SB 转换后
+        # 跳跃静默消失: 节点还能连, 但抗封锁能力没了, 而且不报任何东西。
+        hop = d.get("ports") or d.get("mport")
+        if hop:
+            sp = _parse_server_ports(hop)
+            if sp:
+                ob["server_ports"] = sp
+                ob.pop("server_port", None)
     elif sbtype == "tuic":
         ob["uuid"] = str(d.get("uuid") or "")
         ob["password"] = str(d.get("password") or "")
@@ -532,6 +577,13 @@ def _std_uri(scheme, rest, frag, prefix):
           "server": host, "server_port": port}
 
     sec = (qd.get("security") or "").lower()
+    # trojan:// 的协议语义**就是** TLS (mihomo / v2rayN / Xray 的链接里
+    # security=tls 只是可选冗余)。原来这里只认显式 security, 于是本仓库
+    # trojan.sh 漏写 security 的链接被当成**明文 trojan** 导入: 没有 tls 段,
+    # 明文去连 TLS 端口, 永远连不上 (内核不报错, 只是不通)。
+    # 缺省按 tls 处理; 显式写 security=none 时仍然尊重。
+    if not sec and scheme == "trojan":
+        sec = "tls"
     net = (qd.get("type") or qd.get("network") or "").lower()
 
     if scheme in ("socks", "http"):
@@ -571,9 +623,22 @@ def _std_uri(scheme, rest, frag, prefix):
         # 不写 obfs 就是"无混淆", 语义与 obfs=none 完全一致。
         if qd.get("obfs") == "salamander" and qd.get("obfs-password"):
             ob["obfs"] = {"type": "salamander", "password": qd["obfs-password"]}
+        # 端口跳跃 (mport): 内核要 `badoption.Listable[string]`, 元素形如
+        # "起:止" (option/hysteria2.go:210; 上游自己的测试就是
+        # []string{F.ToString(port, ":", port)}, test/hysteria2_test.go:49)。
+        # 本仓库自己的链接写的是 "起-止" (hysteria2.sh 的 mport), 必须换成 ":"
+        # 且**保持字符串**: 写成数字数组会得到内核硬错误
+        #   outbounds[0].server_ports: json: cannot unmarshal number into Go
+        #   value of type string
+        # 一条坏链接直接废掉整份客户端配置。另外只有**真的解析出范围**时才
+        # pop server_port, 否则出站会既没有 server_port 也没有 server_ports,
+        # 变成没有地址的节点 (旧代码就是这样: 链接写 30000-31000 -> 参数为空
+        # 数组 + server_port 被删)。
         if qd.get("mport"):
-            ob["server_ports"] = [int(x) for x in qd["mport"].split(",") if x.strip().isdigit()]
-            ob.pop("server_port", None)
+            ports = _parse_server_ports(qd["mport"])
+            if ports:
+                ob["server_ports"] = ports
+                ob.pop("server_port", None)
         if qd.get("upmbps"):
             ob["up_mbps"] = int(qd["upmbps"])
     elif scheme == "tuic":
