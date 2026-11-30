@@ -14,6 +14,11 @@
 #      (mihomo: `convert v2ray subscribe error: format invalid` -> 0 节点)。
 #   4. 链接里的 sni 不能是 IP 字面量 (mihomo: x509 ... doesn't contain any IP SANs)。
 #   5. hy2 / tuic 链接必须带 alpn (SB 自己的不变量, 缺了说明模板被改坏)。
+#   6. trojan 链接必须显式 security=tls|reality
+#      (缺了它, to_sb / 第三方客户端会按**明文 trojan** 导入 -> TLS 端口永远连不上)。
+#   7. hy2 的 mport 转成 outbound 时必须是 ["起:止"] **字符串**
+#      (内核是 badoption.Listable[string]; 数字数组 = 硬错误, 一条坏链接废掉整份配置),
+#      且没有 mport 时不能把 server_port 删掉。
 #
 # 两种检查一起跑:
 #   A. **动态自测**: 在 /tmp 沙箱里用 conf/*.sh 真实代码生成 hy2 (无混淆/有混淆)、
@@ -121,6 +126,16 @@ for i, line in enumerate(lines, 1):
     # ---- 5: tuic 必须带 alpn ----
     if scheme == "tuic" and not query.get("alpn"):
         problems.append("%s: 缺 alpn" % tag)
+
+    # ---- 6: trojan 必须显式声明 security ----
+    # trojan:// 的协议语义是 TLS, 但"没有 security 参数"这条歧义会让
+    # to_sb (旧版) 和一部分第三方客户端按**明文 trojan** 导入: 没有 tls 段,
+    # 明文去连 TLS 端口, 内核不报错, 节点永远连不上。
+    if scheme == "trojan":
+        sc = (query.get("security") or "").strip().lower()
+        if sc not in ("tls", "reality"):
+            problems.append("%s: trojan 链接缺 security=tls|reality "
+                            "(导入方会当明文 trojan, 连 TLS 端口必失败)" % tag)
 
     # ---- vless 的 encryption 只能是 none ----
     # 写成 aes-128-gcm 的 vless 链接是"vmess+REALITY 被误标成 vless://"的指纹:
@@ -288,6 +303,64 @@ run_selftest() {
     else
         note "A5: vless 沙箱生成跳过 (见 $SANDBOX/gen-vless.log)"
     fi
+
+    # A6: trojan TLS 形态的链接必须显式带 security=tls
+    #     (链接是给别人/别的客户端看的, 不能指望导入方替我们猜)
+    local troot="$SANDBOX/root-trojan-$$"
+    rm -rf "$troot"
+    if ( sandbox_env trojan "$troot" SB_BATCH_CERT=real SB_BATCH_CERT_CRT="$SANDBOX/tls.crt" \
+            SB_BATCH_CERT_KEY="$SANDBOX/tls.key" SB_BATCH_CERT_DOMAIN=check.example.com
+         bash "$SANDBOX/runner.sh" trojan ) > "$SANDBOX/a6.txt" 2>/dev/null; then
+        if grep -q "security=tls" "$SANDBOX/a6.txt"; then
+            ok "A6: trojan TLS 链接带 security=tls"
+        else
+            bad "A6: trojan TLS 链接缺 security=tls (对方会当明文 trojan): $(cat "$SANDBOX/a6.txt")"
+        fi
+        validate_file "$SANDBOX/a6.txt" "A6 trojan (TLS)" || FAILED=1
+    else
+        note "A6: trojan 沙箱生成未跑起来 (见 $SANDBOX/gen-trojan.log)"
+    fi
+
+    # A7: hy2 服务端带宽方向 (入站 up = 客户端下行) + UDP/QUIC 监听形状
+    #     入站 up_mbps/down_mbps 是"服务端发送/接收" (protocol/hysteria2/
+    #     inbound.go:187-188), 与客户端语义相反; 两侧同值 = 用户选的下载被压成上传值。
+    local hroot="$SANDBOX/root-hy2-$$"
+    rm -rf "$hroot"
+    if ( sandbox_env hysteria2 "$hroot" SB_HY2_UP_MBPS=60 SB_HY2_DOWN_MBPS=200
+         bash "$SANDBOX/runner.sh" hysteria2 ) >/dev/null 2>&1; then
+        local cf up dn n v6 n4
+        cf=$(ls "$hroot"/config/hysteria2-*.json 2>/dev/null | head -1)
+        up=$(jq -r '.inbounds[0].up_mbps // ""' "$cf" 2>/dev/null)
+        dn=$(jq -r '.inbounds[0].down_mbps // ""' "$cf" 2>/dev/null)
+        if [[ "$up" == "200" && "$dn" == "60" ]]; then
+            ok "A7a: hy2 服务端带宽方向正确 (up_mbps=$up=客户端下行, down_mbps=$dn=客户端上行)"
+        else
+            bad "A7a: hy2 服务端 up/down 方向反了 (up_mbps=$up down_mbps=$dn, 期望 200/60)"
+        fi
+        if jq -e '[.inbounds[].listen | select(. == "::")] | length == 0' "$cf" >/dev/null 2>&1; then
+            ok "A7b: hy2 不监听 :: (规避 QUIC 回包源地址被路由表改写)"
+        else
+            bad "A7b: hy2 仍在监听 :: —— 多 IPv6 地址的机器上 QUIC 握手会超时"
+        fi
+        n=$(jq -r '.inbounds | length' "$cf" 2>/dev/null)
+        v6=$(jq -r '[.inbounds[].listen | select(test(":"))] | length' "$cf" 2>/dev/null)
+        n4=$(jq -r '[.inbounds[] | select(.listen == "0.0.0.0")] | length' "$cf" 2>/dev/null)
+        if [[ "${v6:-0}" == "0" ]]; then
+            if [[ "$n" == "1" && "$n4" == "1" ]]; then
+                ok "A7c: 无 IPv6 机器 -> 单条 0.0.0.0 inbound"
+            else
+                bad "A7c: 无 IPv6 时应只有 1 条 0.0.0.0 inbound (实际 n=$n v4=$n4)"
+            fi
+        else
+            if [[ "$n" == "2" && "$n4" == "1" ]]; then
+                ok "A7c: 有 IPv6 机器 -> 具体 IPv6 inbound + 同端口 0.0.0.0 (-v4)"
+            else
+                bad "A7c: 有 IPv6 时应为 2 条 inbound (具体 v6 + 0.0.0.0), 实际 n=$n v6=$v6 v4=$n4"
+            fi
+        fi
+    else
+        bad "A7: hy2 沙箱生成失败 (见 $SANDBOX/gen-hysteria2.log)"
+    fi
 }
 
 # ---------------------------------------------------------------- B. 产物扫描
@@ -358,6 +431,91 @@ YAML
         ok "D3: 老 vmess 链接 (uuid 键) 拿到了 UUID"
     else
         bad "D3: 老 vmess 链接导入后 UUID 为空 (老链接会变成永远连不通的节点)"
+    fi
+
+    # D4: hy2 端口跳跃 (mport) -> server_ports 必须是 ["起:止"] **字符串**。
+    #     内核字段是 badoption.Listable[string] (option/hysteria2.go:210),
+    #     写成数字数组 = `cannot unmarshal number into Go ... type string`,
+    #     一条坏链接废掉整份客户端配置; 解析不出范围时还**不能**删 server_port。
+    printf '%s\n' 'hysteria2://pw@1.2.3.4:31001?mport=30000-31000&sni=a.example.com&alpn=h3#hop-hy2' > "$d/hy2hop.txt"
+    out=$(python3 "$SRC/src/client/to_sb.py" "$d/hy2hop.txt" 2>"$d/hy2hop.err"); rc=$?
+    printf '%s' "$out" > "$d/d4.json"
+    if (( rc == 0 )) && [[ "$(printf '%s' "$out" | jq -c '.outbounds[0].server_ports' 2>/dev/null)" == '["30000:31000"]' ]]; then
+        ok "D4: hy2 mport=30000-31000 -> server_ports=[\"30000:31000\"] (字符串, 内核要的形态)"
+    else
+        bad "D4: hy2 mport 转换结果不对: $(printf '%s' "$out" | jq -c '.outbounds[0] | {server_port,server_ports}' 2>/dev/null)"
+    fi
+
+    printf '%s\n' 'hysteria2://pw@1.2.3.4:31001?sni=a.example.com&alpn=h3#plain-hy2' > "$d/hy2plain.txt"
+    out=$(python3 "$SRC/src/client/to_sb.py" "$d/hy2plain.txt" 2>/dev/null)
+    printf '%s' "$out" > "$d/d4b.json"
+    if [[ "$(printf '%s' "$out" | jq -r '.outbounds[0].server_port // empty' 2>/dev/null)" == "31001" ]]; then
+        ok "D4b: 没有 mport 的 hy2 链接保留 server_port (不会变成没有地址的节点)"
+    else
+        bad "D4b: 没有 mport 的 hy2 链接 server_port 被删了 (出站没有任何地址)"
+    fi
+
+    # D5: 没有 security 参数的 trojan 链接 -> 必须按 TLS 导入
+    printf '%s\n' 'trojan://pw2@9.9.9.9:443?sni=a.example.com&type=ws&path=/x&host=a.example.com#legacy-trojan' > "$d/trojan-nosec.txt"
+    out=$(python3 "$SRC/src/client/to_sb.py" "$d/trojan-nosec.txt" 2>"$d/trojan-nosec.err"); rc=$?
+    printf '%s' "$out" > "$d/d5.json"
+    if (( rc == 0 )) && printf '%s' "$out" | jq -e '.outbounds[0].tls.enabled == true' >/dev/null 2>&1; then
+        ok "D5: 无 security 参数的 trojan 链接仍按 TLS 导入"
+    else
+        bad "D5: 无 security 参数的 trojan 被当成明文导入 (没有 tls 段 = 永远连不上)"
+    fi
+
+    # D6: 两个导入器对同一条 mport 链接必须给出**同一个**形态
+    #     (srv 面板 outbound_uri.py 与客户端面板 to_sb.py 是两份独立实现,
+    #      这条回归就是防止它们再次漂移: 一边 ["30000:31000"]、另一边数字数组/报错)。
+    printf '%s\n' 'hysteria2://pw3@1.2.3.4:31001?mport=30000-31000&sni=a.example.com&alpn=h3#hop' > "$d/hy2hop2.txt"
+    python3 "$SRC/src/conf/outbound_uri.py" "$(cat "$d/hy2hop2.txt")" > "$d/ou_full.json" 2>"$d/ou.err"
+    if jq -e '.ok == true' "$d/ou_full.json" >/dev/null 2>&1; then
+        jq '{outbounds: [.outbound]}' "$d/ou_full.json" > "$d/d6ou.json"
+        jq -c '.outbound | {server_ports, server_port}' "$d/ou_full.json" > "$d/ou.cmp"
+    else
+        : > "$d/d6ou.json"
+        echo 'IMPORT-FAILED' > "$d/ou.cmp"
+        bad "D6: outbound_uri.py 导不进自家 mport 链接: $(jq -r '.error' "$d/ou_full.json" 2>/dev/null | head -1)"
+    fi
+    out=$(python3 "$SRC/src/client/to_sb.py" "$d/hy2hop2.txt" 2>/dev/null)
+    printf '%s' "$out" > "$d/d6ts.json"
+    printf '%s' "$out" | jq -c '.outbounds[0] | {server_ports, server_port}' > "$d/ts.cmp"
+    if [[ "$(cat "$d/ou.cmp")" == "$(cat "$d/ts.cmp")" ]] \
+       && jq -e '.outbounds[0].server_ports == ["30000:31000"]' "$d/d6ts.json" >/dev/null 2>&1; then
+        ok "D6: outbound_uri.py 与 to_sb.py 对同一条 mport 链接结论一致 ($(cat "$d/ts.cmp"))"
+    else
+        bad "D6: 两个导入器结论不一致 (outbound_uri=$(cat "$d/ou.cmp") to_sb=$(cat "$d/ts.cmp"))"
+    fi
+
+    # D6b: mihomo 的 hy2 ports (端口跳跃) 不能被丢掉
+    cat > "$d/hop.yaml" <<'YAML'
+proxies:
+- {type: hysteria2, server: a.example.com, port: 443, ports: "30000-31000", password: pw, sni: a.example.com, name: hop-clash}
+YAML
+    out=$(python3 "$SRC/src/client/to_sb.py" "$d/hop.yaml" 2>/dev/null)
+    printf '%s' "$out" > "$d/d6clash.json"
+    if [[ "$(printf '%s' "$out" | jq -c '.outbounds[0].server_ports' 2>/dev/null)" == '["30000:31000"]' ]] \
+       && ! printf '%s' "$out" | jq -e '.outbounds[0].server_port' >/dev/null 2>&1; then
+        ok "D6b: mihomo 的 ports 转成 server_ports (不再静默丢端口跳跃)"
+    else
+        bad "D6b: mihomo ports 没被转换: $(printf '%s' "$out" | jq -c '.outbounds[0] | {server_port,server_ports}' 2>/dev/null)"
+    fi
+
+    # D4c: 上面这些转换结果必须真的能被内核加载 (有二进制时; 只读 check)
+    local bin="${SB_BIN:-}"
+    [[ -x "$bin" ]] || bin=$(command -v sing-box 2>/dev/null || true)
+    if [[ -n "$bin" && -x "$bin" ]]; then
+        local -a kfiles=("$d/d4.json" "$d/d4b.json" "$d/d5.json" "$d/d6ts.json" "$d/d6clash.json")
+        [[ -s "$d/d6ou.json" ]] && kfiles+=("$d/d6ou.json")
+        if jq -s '{outbounds: [.[] | .outbounds[]]}' "${kfiles[@]}" > "$d/kernel.json" 2>/dev/null \
+           && "$bin" check -D "$d" -c "$d/kernel.json" >/dev/null 2>"$d/kernel.err"; then
+            ok "D4c: 转换出来的 ${#kfiles[@]} 份 outbound 全部通过 sing-box check ($bin)"
+        else
+            bad "D4c: 转换出来的 outbound 过不了 sing-box check: $(tail -2 "$d/kernel.err" 2>/dev/null | tr '\n' ' ')"
+        fi
+    else
+        note "D4c: 没有 sing-box 二进制, 跳过内核校验 (设 SB_BIN 可启用)"
     fi
 }
 

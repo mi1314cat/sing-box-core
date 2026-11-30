@@ -65,9 +65,18 @@ add_config() {
     # 端到端 3/3, 服务端无 "server rejected ECH"。
     # 这三个协议只走直连, 没有 CDN 在中间终结 TLS, 所以固定 direct。
     sb_ask_ech "$CERT_DOMAIN" direct
+    # 内核枚举只有 cubic / new_reno / bbr (option/tuic.go:8), 真正的校验在
+    # sing-quic/tuic/service.go: 未知值直接 `unknown congestion control algorithm`
+    # -> 建节点/启动 FATAL (实测 1.14.2 与 1.14.6 的 `sing-box check` 都失败)。
+    # 菜单里继续叫 "new-reno" (大家都这么写), 但**发出去的值必须是 new_reno**。
     local congestion
     congestion=$(safe_read "拥塞控制 (bbr/cubic/new-reno)" "bbr")
-    case "$congestion" in bbr|cubic|new-reno) ;; *) congestion="bbr"; print_warn "未知算法, 已回落 bbr" ;; esac
+    congestion="${congestion,,}"
+    case "$congestion" in
+        bbr|cubic) ;;
+        new-reno|new_reno) congestion="new_reno" ;;
+        *) congestion="bbr"; print_warn "未知算法, 已回落 bbr" ;;
+    esac
 
     # 取序号与文件路径 (这两行之前被改 tag 时误删了 —— 结果 write_config 收到
     # 空的路径, 报 "lib.sh: line 1965: : No such file or directory")
@@ -94,6 +103,11 @@ add_config() {
 }
 EOF
 )
+    # TUIC 是 QUIC/UDP 协议: 监听 "::" 时回包源地址由路由表决定, 多 IPv6 地址的
+    # 机器上握手必超时。这里按 sb_quic_listen_plan 展开成
+    # "具体 IPv6 inbound" + 同端口 "0.0.0.0 inbound(-v4)" (线上取证就是这个形状,
+    # SB-09); 没有可用 IPv6 的机器仍然是单条 0.0.0.0。
+    json=$(sb_quic_expand_inbounds "$json" "$listen_ip" "$tag" "${server_ip:-}")
     backup_config config
     write_config "$file" "$json" || return 1
     if ! sb_check; then rm -f "$file"; print_error "已删除非法配置文件（现网未受影响）"; return 1; fi

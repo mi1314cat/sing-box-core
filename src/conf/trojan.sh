@@ -217,7 +217,11 @@ EOF
         # alpn 必须跟着传输走: grpc / http(H2) 要 h2, 写死 http/1.1 会
         # 让客户端在 TLS 握手时与需要 h2 的服务端协商失败。
         local link_alpn; link_alpn=$(sb_transport_alpn "$TR_TYPE" | tr -d '[]"')
-        link="trojan://$password@$server_ip:$listen_port?sni=$CERT_DOMAIN&alpn=$link_alpn${pin:+&pinSHA256=$pin}$(sb_transport_link_params "$TR_TYPE" "$TR_PATH" "$TR_SVC" "$TR_HOST")$mux_link$ech_link$fr_link#$(sb_tag_display "$tag")"
+        # security=tls **必须显式写**: 本仓库的 to_sb.py 按 "没有 security 参数
+        # = 明文 trojan" 处理 (业界链接也普遍这么约定), 缺了它导入自家链接就得到
+        # 一个没有 tls 段的 trojan 出站 —— 明文去连 TLS 端口, 永远连不上。
+        # vless 的链接一直有 security=tls, trojan 这条是漏的。
+        link="trojan://$password@$server_ip:$listen_port?security=tls&sni=$CERT_DOMAIN&alpn=$link_alpn${pin:+&pinSHA256=$pin}$(sb_transport_link_params "$TR_TYPE" "$TR_PATH" "$TR_SVC" "$TR_HOST")$mux_link$ech_link$fr_link#$(sb_tag_display "$tag")"
     fi
     local utls_fp; utls_fp=$(ask_utls_fingerprint)
     local ctr_json ctr_sep="" alpn_json
