@@ -147,6 +147,7 @@ bash src/conf/vless.sh list|del     # 查看 / 删除
 | 全协议脚本 | `batch.sh` 的 `PROTOS` 已包含 `snell`（默认 v5，零交互） |
 | 分享 | 项目统一的 HTTP 分享链接（返回 sing-box JSON）+ `out/sb_share-*.txt` 里的 `snell://` URI |
 | 客户端 | `sb-client` 可直接导入分享 URL / `snell://`；菜单 4 → 3 也可手动建 Snell 节点 |
+| mihomo YAML | v5 节点输出 `version: 4`；v6 单 PSK 节点输出 `version: 6 + mode`（需 mihomo **≥ 1.19.34**，旧版会报 `snell version error: 6`）。v6 多用户 `userkey` 官方文档已列出，但 mihomo 1.19.34 出站源码尚未实现，故不生成 YAML |
 
 版本配对是内核的硬约束：**服务端 v5 必须用客户端 version=4**（v5 线上格式与 v4 相同），
 **服务端 v6 必须用客户端 version=6**。`snell.sh` 生成客户端产物时已自动配对，

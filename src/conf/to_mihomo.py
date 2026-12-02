@@ -143,16 +143,33 @@ def conv(ob, certdir):
         if ob.get("udp_over_tcp"):
             d["udp-over-tcp"] = True
     elif t == "snell":
-        # mihomo 原生支持 Snell (v4 线上格式; 服务端 v5 与 v4 线上相同)。
-        # 字段: psk / version / obfs-opts / reuse / udp —— 不是 password。
-        # Snell v6 是新的线上格式, mihomo 1.19.x 尚未支持, 不产出会连不上的 YAML。
-        if int(ob.get("version") or 4) == 6:
-            return None, "Snell v6 线上格式 —— mihomo 1.19.x 尚未支持 (sing-box 客户端可用)"
+        # mihomo 原生支持 Snell。字段: psk / version / obfs-opts / reuse / udp,
+        # v6 额外有 mode —— 不是 password。
+        # v5 服务端与 v4 线上格式相同, 所以 v5 节点输出 version: 4;
+        # v6 节点输出 version: 6 + mode (需 mihomo >= 1.19.34;
+        # 旧版会报 "snell version error: 6")。
+        try:
+            sver = int(ob.get("version") or 4)
+        except (TypeError, ValueError):
+            sver = 4
+        if sver not in (4, 6):
+            sver = 4
+        if sver == 6 and ob.get("userkey"):
+            # 官方文档已列出 userkey, 但 mihomo v1.19.34 / master 的
+            # adapter/outbound/snell.go 里 SnellOption 并没有 userkey 字段
+            # (只有 inbound 侧支持 users[])。产出 YAML 会是一个连不上的节点:
+            # 服务端 users[] 模式要求 ClientID, mihomo 发不出来 -> "bad user key"。
+            return None, "Snell v6 多用户 (userkey) —— mihomo 1.19.34 出站未实现 userkey, 连不上 (sing-box 客户端可用)"
         d["type"] = "snell"
         d["psk"] = ob.get("psk") or ""
-        d["version"] = 4
-        if ob.get("obfs_mode") == "http":
-            d["obfs-opts"] = {"mode": "http", "host": ob.get("obfs_host") or "bing.com"}
+        d["version"] = sver
+        if sver == 6:
+            mode = ob.get("mode") or "default"
+            d["mode"] = mode if mode in ("default", "unshaped", "unsafe-raw") else "default"
+        else:
+            # v6 不支持 http/tls 混淆, 只有 v4 线上格式才写 obfs-opts
+            if ob.get("obfs_mode") == "http":
+                d["obfs-opts"] = {"mode": "http", "host": ob.get("obfs_host") or "bing.com"}
         if ob.get("reuse"):
             d["reuse"] = True
         if ob.get("network") == "tcp":
