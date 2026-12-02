@@ -154,12 +154,13 @@ def conv(ob, certdir):
             sver = 4
         if sver not in (4, 6):
             sver = 4
-        if sver == 6 and ob.get("userkey"):
+        if ob.get("userkey"):
+            # 多用户 (v5/v6 都有) 的客户端必须发送 userkey/ClientID。
             # 官方文档已列出 userkey, 但 mihomo v1.19.34 / master 的
             # adapter/outbound/snell.go 里 SnellOption 并没有 userkey 字段
             # (只有 inbound 侧支持 users[])。产出 YAML 会是一个连不上的节点:
             # 服务端 users[] 模式要求 ClientID, mihomo 发不出来 -> "bad user key"。
-            return None, "Snell v6 多用户 (userkey) —— mihomo 1.19.34 出站未实现 userkey, 连不上 (sing-box 客户端可用)"
+            return None, "Snell 多用户 (userkey) —— mihomo 1.19.34 出站未实现 userkey, 连不上 (sing-box 客户端可用)"
         d["type"] = "snell"
         d["psk"] = ob.get("psk") or ""
         d["version"] = sver
