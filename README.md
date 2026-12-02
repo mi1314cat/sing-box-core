@@ -1,7 +1,7 @@
 # SB-Panel — sing-box 服务端 / 客户端面板
 
 个人 sing-box 核心管理面板：**服务端节点管理 + 客户端配置生成 + 分享链接（限次/一次性授权）**。
-两端内核均为 [SagerNet/sing-box](https://github.com/SagerNet/sing-box)，当前锁定 **1.14.2**。
+
 
 - **一个统一 systemd 服务**，绝不为协议开独立服务；多协议节点通过 sing-box `-C` 多文件合并加载。
 - **11 个协议模块（含 Snell）+ 35 个预置方案**（协议 × TLS 模式 × 传输的常用组合），建节点时选编号即可。
