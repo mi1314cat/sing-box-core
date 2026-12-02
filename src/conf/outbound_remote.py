@@ -32,6 +32,7 @@ REQUIRED_FIELDS = {
     "tuic": ["uuid", "password"],
     "anytls": ["password"],
     "shadowtls": ["password"],
+    "snell": ["psk"],
     "naive": ["username", "password"],
     "http": ["username", "password"],
     "socks": [],

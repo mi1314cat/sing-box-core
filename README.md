@@ -4,7 +4,7 @@
 两端内核均为 [SagerNet/sing-box](https://github.com/SagerNet/sing-box)，当前锁定 **1.14.2**。
 
 - **一个统一 systemd 服务**，绝不为协议开独立服务；多协议节点通过 sing-box `-C` 多文件合并加载。
-- **10 个协议模块 + 35 个预置方案**（协议 × TLS 模式 × 传输的常用组合），建节点时选编号即可。
+- **11 个协议模块（含 Snell）+ 35 个预置方案**（协议 × TLS 模式 × 传输的常用组合），建节点时选编号即可。
 - 协议模块独立 `src/conf/*.sh`，Reality 伪装域名运行时拉取
   https://raw.githubusercontent.com/mi1314cat/One-click-script/main/domains.sh 统一源 `random_website()`（本地不复制），失败才回退 `www.oracle.com`。
 
@@ -53,7 +53,7 @@ bash <(curl -Ls https://github.com/mi1314cat/sing-box-core/raw/refs/heads/main/i
 第一次装完，按这个顺序最省事：
 
 1. **菜单 1 → 内核安装**：确认 sing-box 版本（1.14.2）
-2. **菜单 2 → 12 全协议一键生成**：一次建出全套节点，回答几个问题即可
+2. **菜单 2 → 11 全协议一键生成**：一次建出全套节点，回答几个问题即可
 3. **菜单 9 → 客户端产物**：导出 JSON / YAML / 分享链接
 4. 客户端导入，或把分享链接发给别人
 
@@ -92,7 +92,7 @@ bash <(curl -Ls https://github.com/mi1314cat/sing-box-core/raw/refs/heads/main/i
 │   ├── batch.sh             #   全协议批量生成
 │   ├── vless.sh vmess.sh trojan.sh anytls.sh
 │   ├── shadowsocks.sh hysteria2.sh tuic.sh
-│   ├── naive.sh shadowtls.sh reality.sh
+│   ├── naive.sh shadowtls.sh reality.sh snell.sh
 │   ├── cdn.sh cdn_menu.sh cdn_nginx.sh cdn_node.sh
 │   ├── to_mihomo.py         #   sing-box outbound → mihomo YAML 转换器
 │   ├── share.sh             #   限次分享链接
@@ -111,8 +111,7 @@ bash <(curl -Ls https://github.com/mi1314cat/sing-box-core/raw/refs/heads/main/i
 
 ## 协议与预置方案
 
-10 个协议模块，35 个预置方案：
-
+11 个协议模块（含 Snell），35 个预置方案：
 | 协议 | 预置数 | 模块 | 说明 |
 |---|:--:|---|---|
 | VLESS | 9 | `vless.sh` | REALITY ×4 + CDN(ws/grpc/h2) ×3 + CDN+ECH ×2 |
@@ -125,6 +124,7 @@ bash <(curl -Ls https://github.com/mi1314cat/sing-box-core/raw/refs/heads/main/i
 | NaiveProxy | 2 | `naive.sh` | 自签（默认）、真证书 |
 | Reality | — | `reality.sh` | 独立的 VLESS+Reality 入口 |
 | ShadowTLS | — | `shadowtls.sh` | v3 + 内层 SS-2022（双 inbound） |
+| Snell | — | `snell.sh` | sing-box 原生 v5/v6（无 TLS；v5↔客户端 v4，v6↔v6） |
 
 命令行直接调模块：
 
@@ -133,17 +133,42 @@ bash src/conf/vless.sh add          # 交互式建节点
 bash src/conf/vless.sh list|del     # 查看 / 删除
 ```
 
+### Snell（sing-box 原生）
+
+`snell.sh` 直接生成 sing-box 原生 `inbound`，**不下载也不守护任何 snell-server**，
+与其它协议共用单内核 / 单 service / `config/` 多文件 / `out/` 客户端产物。
+
+| 项 | 支持 |
+|---|---|
+| 服务端版本 | `5`（默认，支持 `obfs_mode: http`）/ `6`（`mode: default|unshaped|unsafe-raw`，PSK ≥ 12 字节） |
+| 认证 | 单 PSK，或 `users[]` 多用户（客户端用 `userkey`） |
+| 节点管理 | 独立 `add / list / edit / del`，可改端口、PSK、版本、混淆/整形、多用户、节点名、`reuse` |
+| 多节点 | `snell-01.json`、`snell-02.json` …，`tag` 默认 `snellNN-plain`，可自定义 |
+| 全协议脚本 | `batch.sh` 的 `PROTOS` 已包含 `snell`（默认 v5，零交互） |
+| 分享 | 项目统一的 HTTP 分享链接（返回 sing-box JSON）+ `out/sb_share-*.txt` 里的 `snell://` URI |
+| 客户端 | `sb-client` 可直接导入分享 URL / `snell://`；菜单 4 → 3 也可手动建 Snell 节点 |
+
+版本配对是内核的硬约束：**服务端 v5 必须用客户端 version=4**（v5 线上格式与 v4 相同），
+**服务端 v6 必须用客户端 version=6**。`snell.sh` 生成客户端产物时已自动配对，
+分享链接里的 `version=` 也是客户端版本。
+
+```bash
+bash src/conf/snell.sh add      # 建节点（自动选端口/PSK，可自定义版本与混淆）
+bash src/conf/snell.sh edit     # 修改
+bash src/conf/share.sh create snell01-plain 1 24   # 发分享链接
+```
+
 ---
 
 ## 批量生成
 
-菜单「节点管理 → 12 全协议一键生成」，或 `bash src/conf/batch.sh`。
+菜单「节点管理 → 11 全协议一键生成」，或 `bash src/conf/batch.sh`。
 
 批量之前会**统一问一遍所有功能选项**，而不是生成完再逐个进节点菜单改十几次：
 
 ### 产出清单
 
-一轮全协议批量 = **13 个节点**（下表省略服务器前缀；实际 tag 是
+一轮全协议批量 = **14 个节点**（下表省略服务器前缀；实际 tag 是
 `🇺🇸 hostname-anytls01-TLS` 这种形式，见[服务器标识](#服务器标识节点名前缀)）：
 
 | 节点 | 协议 | 接入 | 第二形态 |
@@ -153,11 +178,11 @@ bash src/conf/vless.sh list|del     # 查看 / 删除
 | `vless01-TLS-CDN` | VLESS | **CDN** | — |
 | `vmess01-TLS-CDN` | VMess | **CDN** | `vmess02-REALITY` |
 | `trojan01-TLS-CDN` | Trojan | **CDN** | `trojan02-REALITY` |
-| `hysteria201-TLS` / `tuic01-TLS` / `shadowsocks01-plain` / `shadowtls01-TLS` / `naive01-TLS` | — | 直连 | — |
+| `hysteria201-TLS` / `tuic01-TLS` / `shadowsocks01-plain` / `shadowtls01-TLS` / `naive01-TLS` / `snell01-plain` | — | 直连 | — |
 
 只有 **vless / vmess / trojan** 能走 CDN —— 它们带 Transport 字段（ws/grpc/http），
 Cloudflare 代理的是 HTTP(S) 上的东西。anytls / hysteria2 / tuic / shadowsocks /
-naive / shadowtls 都是原生 TCP/UDP 协议，**内核层面就过不了 CDN**，名字里
+naive / shadowtls / snell 都是原生 TCP/UDP 协议，**内核层面就过不了 CDN**，名字里
 也就不会出现 `-CDN`。
 
 `anytls02-REALITY` 曾经产不出来：`ask_cert` 里
@@ -329,7 +354,7 @@ trojan03-TLS-CDN           CDN   grpc   mux
 
 | 菜单 | 作用 |
 |---|---|
-| `12) 全协议一键生成` | 已存在的协议会先问一次：跳过（幂等）或覆盖全部 |
+| `11) 全协议一键生成` | 已存在的协议会先问一次：跳过（幂等）或覆盖全部 |
 | batch 菜单 `3)` | 强制覆盖，不再询问 |
 | `13) 清空全部节点` | 一键删光（配置 + 客户端产物 + 分享令牌），需输入 `yes` |
 

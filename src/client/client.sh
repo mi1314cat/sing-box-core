@@ -1123,7 +1123,7 @@ _sb_fetch_err() { # <状态码>
 # ---------- add: share URL / 本地文件导入 ----------
 add_node() {
     local src="$1"
-    [[ -n "$src" ]] || { print_err "用法: client.sh add <share-url|本地配置文件>"; return 1; }
+    [[ -n "$src" ]] || { print_err "用法: client.sh add <share-url|节点 URI|本地配置文件>"; return 1; }
     # 本次导入的节点 tag, 供后面反推订阅前缀。必须在每次 add_node 开头清空 ——
     # 否则上一批的 tag 会混进来, 前缀取错。
     IMPORTED_TAGS=""
@@ -1146,6 +1146,12 @@ add_node() {
         # 写死的地址会变成一条永远拉不到的订阅。
         IF_SOURCE="$src"
         PENDING_SUB_URL="$src"
+    elif [[ "$src" =~ ^[A-Za-z][A-Za-z0-9+.-]*:// ]]; then
+        # 单条节点 URI (snell:// / ss:// / vless:// ...)。以前只认 http(s)
+        # 或本地文件, 用户把一条节点 URI 贴进菜单 3 会被当成路径 -> "无法读取"。
+        # 写进临时文件后交给下面的格式识别/转换器, 与订阅走同一条链路。
+        printf '%s\n' "$src" > "$tmp" || { rm -f "$tmp"; print_err "写入临时文件失败"; return 1; }
+        export IF_SOURCE="$src"
     else
         cp "$src" "$tmp" || { rm -f "$tmp"; print_err "无法读取 $src"; return 1; }
         export IF_SOURCE="$src"
@@ -1620,16 +1626,104 @@ update_node() {
 # 那个 socks/http 端口出去。
 # 注意这是 outbound (客户端主动连出去), 不是在本机开一个 socks 端口给别人连
 # (那是 mixed-port 的事, 见 write_mixed_conf)。两者方向相反, 别混。
+# ---------- 手动添加 Snell 节点 ----------
+# 与服务端 snell.sh 共用同一套字段语义:
+#   服务端 v5 ↔ 客户端 v4 (线上格式相同), 服务端 v6 ↔ 客户端 v6
+#   内核字段: version / psk / reuse / network / userkey (v6: mode)
+# 不经过分享链接也能单独建节点; 生成后由菜单 4 的 apply_change 统一重启。
+add_snell_manual() {
+    local srv port sver cver psk obfs obfshost mode ukey reuse tag x
+
+    echo
+    read -r -p "  服务器地址 (IP/域名): " srv || { echo; return 0; }
+    srv="${srv// /}"
+    [[ -n "$srv" ]] || { print_err "服务器地址不能为空"; return 1; }
+
+    read -r -p "  服务器端口: " port || { echo; return 0; }
+    port="${port// /}"
+    if ! [[ "$port" =~ ^[0-9]+$ ]] || (( port < 1 || port > 65535 )); then
+        print_err "端口必须是 1-65535 的整数"; return 1
+    fi
+
+    read -r -p "  服务端 Snell 版本 [5/6, 回车=5]: " sver || { echo; return 0; }
+    sver="${sver// /}"; [[ -z "$sver" ]] && sver=5
+    case "$sver" in
+        5|6) ;;
+        *) print_err "只支持服务端版本 5 或 6"; return 1 ;;
+    esac
+    [[ "$sver" == "5" ]] && cver=4 || cver=6
+
+    read -r -p "  PSK 预共享密钥: " psk || { echo; return 0; }
+    psk="${psk}"
+    [[ -n "$psk" ]] || { print_err "PSK 不能为空"; return 1; }
+    local pn; pn=$(printf '%s' "$psk" | wc -c | tr -d ' ')
+    if (( pn > 255 )); then print_err "PSK 不能超过 255 字节"; return 1; fi
+    if [[ "$cver" == "6" ]] && (( pn < 12 )); then
+        print_err "Snell v6 要求 PSK 至少 12 字节 (当前 $pn)"; return 1
+    fi
+
+    if [[ "$cver" == "4" ]]; then
+        read -r -p "  obfs 混淆 [1=none 2=http, 回车=1]: " x || { echo; return 0; }
+        x="${x// /}"
+        obfs="none"; obfshost="bing.com"
+        if [[ "$x" == "2" ]]; then
+            obfs="http"
+            read -r -p "  obfs Host 头 (默认 bing.com): " obfshost || { echo; return 0; }
+            obfshost="${obfshost// /}"; [[ -z "$obfshost" ]] && obfshost="bing.com"
+        fi
+        mode="default"
+    else
+        obfs="none"; obfshost="bing.com"
+        read -r -p "  v6 mode [1=default 2=unshaped 3=unsafe-raw, 回车=1]: " x || { echo; return 0; }
+        x="${x// /}"
+        case "$x" in 2) mode="unshaped";; 3) mode="unsafe-raw";; *) mode="default";; esac
+    fi
+
+    read -r -p "  userkey (多用户服务端才需要, 留空=不用): " ukey || { echo; return 0; }
+    ukey="${ukey// /}"
+    read -r -p "  启用连接复用 reuse? [y/N]: " reuse || { echo; return 0; }
+    local rj=false
+    [[ "${reuse// /}" =~ ^[yY] ]] && rj=true
+
+    local defname="SNELL-${srv}-${port}"
+    read -r -p "  节点名 (默认 ${defname}): " tag || { echo; return 0; }
+    tag="${tag// /}"
+    [[ -z "$tag" ]] && tag="$defname"
+    tag=$(printf '%s' "$tag" | tr -c 'A-Za-z0-9._-' '-' | sed 's/^-*//;s/-*$//' | cut -c1-48)
+    [[ -n "$tag" ]] || { print_err "节点名无效"; return 1; }
+    [[ -f "$CLIENT_NODE_DIR/node-$tag.json" ]] && { print_err "同名节点已存在: $tag"; return 1; }
+
+    jq -n --arg tag "$tag" --arg srv "$srv" --argjson port "$port" \
+          --argjson ver "$cver" --arg psk "$psk" --arg obfs "$obfs" \
+          --arg obfshost "$obfshost" --arg mode "$mode" --argjson reuse "$rj" --arg ukey "$ukey" '
+      {outbounds: [
+        ({type: "snell", tag: $tag, server: $srv, server_port: $port,
+          version: $ver, psk: $psk}
+         + (if $reuse then {reuse: true} else {} end)
+         + (if $ver == 4 and $obfs == "http" then {obfs_mode: "http", obfs_host: $obfshost} else {} end)
+         + (if $ver == 6 then {mode: $mode} else {} end)
+         + (if $ukey != "" then {userkey: $ukey} else {} end))
+      ]}' > "$CLIENT_NODE_DIR/node-$tag.json" || { print_err "生成节点文件失败"; return 1; }
+
+    echo "snell://${srv}:${port}" > "$CLIENT_NODE_DIR/node-$tag.txt"
+    printf '{"tag":"%s","source":"local","proto":"snell","server_version":%s,"imported_at":"%s"}\n' \
+        "$tag" "$sver" "$(date -Is)" > "$CLIENT_NODE_DIR/node-$tag.meta"
+    regen_selector
+    print_ok "已添加 Snell 节点 $tag ($srv:$port, 服务端 v$sver / 客户端 v$cver); 现 $(node_count) 个可用节点"
+}
+
+# ---------- 简易本地代理节点 (SOCKS / HTTP) ----------
 add_local_proxy() {
     local t addr port user pass tag defport
-    echo
-    printf "  ${CYAN}1)${RESET} socks5   ${DIM}(另一个内核的本地 SOCKS 端口)${RESET}\n"
+    echo    printf "  ${CYAN}1)${RESET} socks5   ${DIM}(另一个内核的本地 SOCKS 端口)${RESET}\n"
     printf "  ${CYAN}2)${RESET} http     ${DIM}(另一个内核的本地 HTTP 端口)${RESET}\n"
+    printf "  ${CYAN}3)${RESET} snell    ${DIM}(sing-box 原生 Snell v4/v6 出站)${RESET}\n"
     printf "  ${CYAN}0)${RESET} 取消\n"
     local c
-    read -r -p "  节点类型 [1-2, 回车=1]: " c || { echo; return 0; }
+    read -r -p "  节点类型 [1-3, 回车=1]: " c || { echo; return 0; }
     c="${c// /}"
     case "$c" in
+        3) add_snell_manual; return $? ;;
         2) t="http";     defport=7890 ;;
         0) return 0 ;;
         *) t="socks";    defport=1080 ;;
@@ -2254,8 +2348,8 @@ show_panel() {
     printf "  %s节点%s\n" "$DIM" "$RESET"
     ui_menu  1 "安装内核"
     ui_menu  2 "初始化基础配置"
-    ui_menu  3 "添加节点 (分享链接 / 订阅 URL / YAML 片段)"
-    ui_menu  4 "添加简易 HTTP/SOCKS 节点 (接本机或局域网的其它内核)"
+    ui_menu  3 "添加节点 (分享链接 / 订阅 URL / 节点 URI / YAML 片段)"
+    ui_menu  4 "添加简易节点 (HTTP / SOCKS / Snell 手动)"
     ui_menu  5 "订阅管理 (列出 / 更新 / 删除)"
     ui_menu  6 "删除节点 (列表选编号)"
     ui_menu  7 "全部删除节点"
@@ -2281,7 +2375,7 @@ show_panel() {
     case "$c" in
         1) do_install ;;
         2) do_init; do_status ;;
-        3) read -r -p "  分享链接/订阅 URL/本地文件: " u; add_node "$u" && apply_change "节点导入" ;;
+        3) read -r -p "  分享链接/订阅 URL/节点 URI/本地文件: " u; add_node "$u" && apply_change "节点导入" ;;
         4) add_local_proxy && apply_change "简易节点已添加" ;;
         5) subs_menu ;;
         6) del_node_menu && apply_change "节点已删除" ;;

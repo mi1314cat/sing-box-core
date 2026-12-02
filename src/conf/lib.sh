@@ -445,7 +445,7 @@ ask_server_addr() {
 }
 
 # 问一次服务器标识 (节点名前缀)。紧跟 ask_server_addr 之后调用 ——
-# 全部 10 个协议模块都会走 ask_server_addr, 挂在这里等于一次接入全覆盖。
+# 全部协议模块 (含 Snell) 都会走 ask_server_addr, 挂在这里等于一次接入全覆盖。
 # 批量模式下不打扰 (用默认的 旗帜+hostname), 用户要改就设 SB_SERVER_NAME。
 # ---- 服务器标识 (节点名前缀) ----
 # 为什么需要: 用户常在多台服务器 ( DS / ...) 上各跑一份全协议, 再把它们的
@@ -571,7 +571,7 @@ sb_server_name() {
 }
 
 # 问一次服务器标识 (节点名前缀)。紧跟 ask_server_addr 之后调用 ——
-# 全部 10 个协议模块都会走 ask_server_addr, 挂在这里等于一次接入全覆盖。
+# 全部协议模块 (含 Snell) 都会走 ask_server_addr, 挂在这里等于一次接入全覆盖。
 # 批量模式下不打扰 (用默认的 旗帜+hostname), 用户要改就设 SB_SERVER_NAME。
 sb_ask_server_name_hook() {
     [[ -n "${SB_NO_NAME_PROMPT:-}" ]] && return 0
@@ -2326,7 +2326,7 @@ sb_check() { # 整目录校验，exit 0/1；错误输出到 stderr
 # 每个产物本身就是完整的 {"outbounds":[...]}, 所以 `check -c <file>` 即可;
 # 失败必须**明说文件名 + 内核原话**并返回非 0 (不能让坏节点静默进订阅)。
 sb_check_client_artifacts() {
-    local f out bad=0 n=0
+    local f out bad=0 n=0 skip=0
     [[ -x "$SB_BIN" ]] || return 0
     [[ -d "$SB_OUT_DIR" ]] || return 0
     shopt -s nullglob
@@ -2334,6 +2334,16 @@ sb_check_client_artifacts() {
         [[ -f "$f" ]] || continue
         n=$(( n + 1 ))
         if ! out=$("$SB_BIN" check -D "$SB_ROOT" -c "$f" 2>&1); then
+            # 可选组件缺失 ≠ 配置非法: naive 出站需要内核构建里的 cronet 库,
+            # 服务端常用构建没有它 (服务端自己只跑 naive inbound, 不需要 cronet)。
+            # 以前这里一律判死, 后果是 naive 节点一存在, sb_check 就失败 ——
+            # 而所有协议脚本都拿 sb_check 当写配置后的闸门, 于是**任何协议**
+            # 都再也建不出来。如实说明"本机验不了", 不假装通过, 也不误杀。
+            if printf '%s' "$out" | grep -qi "cronet"; then
+                skip=$(( skip + 1 ))
+                print_warn "客户端产物 $(basename "$f") 含 naive, 但本机内核缺少 cronet 库 —— 本轮跳过该产物的本机校验 (不是配置非法)"
+                continue
+            fi
             bad=$(( bad + 1 ))
             print_error "客户端产物不合法: $(basename "$f")"
             printf '%s\n' "$out" | tail -5 | sed 's/^/    /' >&2
@@ -2344,6 +2354,10 @@ sb_check_client_artifacts() {
     if (( bad > 0 )); then
         print_error "客户端产物 $bad/$n 个不合法 —— 它们会被打进 sb_client-all.json / 订阅, 客户端导入即失效"
         return 1
+    fi
+    if (( skip > 0 )); then
+        print_ok "客户端产物校验通过 ($((n - skip))/$n 个; $skip 个因本机缺 cronet 未验)"
+        return 0
     fi
     print_ok "客户端产物校验通过 ($n 个, sing-box check)"
     return 0

@@ -142,6 +142,21 @@ def conv(ob, certdir):
         d["type"] = "ss"; d["cipher"] = ob["method"]; d["password"] = ob["password"]
         if ob.get("udp_over_tcp"):
             d["udp-over-tcp"] = True
+    elif t == "snell":
+        # mihomo 原生支持 Snell (v4 线上格式; 服务端 v5 与 v4 线上相同)。
+        # 字段: psk / version / obfs-opts / reuse / udp —— 不是 password。
+        # Snell v6 是新的线上格式, mihomo 1.19.x 尚未支持, 不产出会连不上的 YAML。
+        if int(ob.get("version") or 4) == 6:
+            return None, "Snell v6 线上格式 —— mihomo 1.19.x 尚未支持 (sing-box 客户端可用)"
+        d["type"] = "snell"
+        d["psk"] = ob.get("psk") or ""
+        d["version"] = 4
+        if ob.get("obfs_mode") == "http":
+            d["obfs-opts"] = {"mode": "http", "host": ob.get("obfs_host") or "bing.com"}
+        if ob.get("reuse"):
+            d["reuse"] = True
+        if ob.get("network") == "tcp":
+            d["udp"] = False
     elif t == "naive":
         return None, "mihomo 无 naive 类型 (官方文档无此页)"
     elif t == "shadowtls":
