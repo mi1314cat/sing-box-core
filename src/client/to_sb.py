@@ -408,8 +408,24 @@ def clash_to_outbound(d, prefix=""):
         ob["password"] = str(d.get("password") or "")
         ob["congestion_control"] = d.get("congestion-controller") or "bbr"
     elif sbtype == "snell":
-        ob["password"] = str(d.get("password") or "")
-        ob["version"] = str(d.get("version") or "4")
+        # mihomo: psk / version / obfs-opts / reuse / udp
+        # sing-box outbound 字段名是 **psk**, 不是 password; version 是数字。
+        # 旧实现写 password + 字符串 version, 内核直接 unknown field -> 整份
+        # 客户端配置 check 失败 (一条 Snell 拖垮全部节点)。
+        ob.pop("password", None)
+        ob["psk"] = str(d.get("psk") or d.get("password") or "")
+        try:
+            ob["version"] = 6 if int(d.get("version") or 4) == 6 else 4
+        except (TypeError, ValueError):
+            ob["version"] = 4
+        oo = d.get("obfs-opts") or {}
+        if ob["version"] == 4 and (oo.get("mode") or d.get("obfs")) in ("http", "tls"):
+            ob["obfs_mode"] = "http"
+            ob["obfs_host"] = str(oo.get("host") or d.get("obfs-host") or "bing.com")
+        if _to_bool(d.get("reuse")):
+            ob["reuse"] = True
+        if d.get("udp") is False:
+            ob["network"] = "tcp"
     elif sbtype == "wireguard":
         ob["private_key"] = d.get("private-key") or d.get("privateKey") or ""
         ob["peer_public_key"] = d.get("public-key") or d.get("publicKey") or ""
@@ -466,7 +482,7 @@ def uri_to_outbound(line, prefix=""):
     if scheme == "socks5":
         scheme = "socks"
     if scheme in ("vless", "trojan", "ss", "socks", "http", "hysteria2", "hy2",
-                  "tuic", "anytls"):
+                  "tuic", "anytls", "snell"):
         return _std_uri(scheme, rest, frag, prefix)
     return None
 
@@ -585,6 +601,37 @@ def _std_uri(scheme, rest, frag, prefix):
     if not sec and scheme == "trojan":
         sec = "tls"
     net = (qd.get("type") or qd.get("network") or "").lower()
+
+    if scheme == "snell":
+        # snell://<psk>@host:port?version=4|6&obfs_mode=http&obfs_host=..#<name>
+        # 非官方 URI 方案, 本项目服务端 snell.sh 按这个形状生成; 与本文件
+        # to_sb 的解析保持同一套字段名 (单双引号都认, 便于手写)。
+        if not user:
+            return None
+        try:
+            cver = int(qd.get("version") or 4)
+        except ValueError:
+            cver = 4
+        ver = 6 if cver == 6 else 4
+        ob["version"] = ver
+        ob["psk"] = user                      # 内核字段是 psk, 不是 password
+        if ver == 4:
+            om = (qd.get("obfs_mode") or qd.get("obfs") or "none").lower()
+            if om in ("http", "tls"):
+                ob["obfs_mode"] = "http"
+                ob["obfs_host"] = qd.get("obfs_host") or qd.get("obfs-host") or "bing.com"
+        else:
+            md = (qd.get("mode") or "default").lower()
+            if md in ("default", "unshaped", "unsafe-raw"):
+                ob["mode"] = md
+        if qd.get("userkey"):
+            ob["userkey"] = qd["userkey"]
+        if (qd.get("reuse") or "").lower() in ("1", "true", "yes", "on"):
+            ob["reuse"] = True
+        nm = (qd.get("network") or "").lower()
+        if nm in ("tcp", "udp"):
+            ob["network"] = nm
+        return ob
 
     if scheme in ("socks", "http"):
         if user:
@@ -714,7 +761,7 @@ def _std_uri(scheme, rest, frag, prefix):
 # --------------------------------------------------------------------------
 # 输入分类
 # --------------------------------------------------------------------------
-URI_RE = re.compile(r"^(vmess|vless|trojan|ss|socks5?|http|hysteria2|hy2|tuic|anytls)://", re.I)
+URI_RE = re.compile(r"^(vmess|vless|trojan|ss|socks5?|http|hysteria2|hy2|tuic|anytls|snell)://", re.I)
 
 
 def looks_base64_sub(text):

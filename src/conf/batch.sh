@@ -24,7 +24,9 @@ SB_LIB="${SB_LIB:-$SELF_DIR/conf/lib.sh}"
 #   anytls  = 同一模块内选配 (默认纯 AnyTLS; 若勾 Reality 则为 AnyTLS+REALITY)
 #   批量里 anytls 走默认形态 (非 Reality), 这样"一键生成"产出的节点
 #   在 mihomo 客户端里也能直接用。
-PROTOS=(reality hysteria2 anytls vless shadowsocks tuic vmess trojan naive shadowtls)
+#   snell = sing-box 原生 Snell (默认 v5; 客户端按 v4 连, 线上格式相同)。
+#   与其它协议一样只写 config/ + out/, 不启任何外部 snell-server。
+PROTOS=(reality hysteria2 anytls vless shadowsocks tuic vmess trojan naive shadowtls snell)
 BATCH_ANSWERS_OVERRIDE=""
 
 # 节点的真实 tag 藏在配置的 outbounds 里, 不能拿文件名去推。
@@ -743,7 +745,14 @@ batch_main() {
         tag=$(basename "$f" .json | tr -d '-')
         port=$(jq -r '.inbounds[0].listen_port' "$f" 2>/dev/null)
         reality_enabled=$(jq -r '.inbounds[0].tls.reality.enabled // false' "$f" 2>/dev/null)
-        if [[ "$reality_enabled" == "true" ]]; then form="REALITY"
+        if [[ "$proto" == "snell" ]]; then
+            # 真实 tag 可能被用户改过名, 而且没有 TLS 段 —— 单独打印版本/混淆
+            tag=$(jq -r '.inbounds[0].tag // "-"' "$f" 2>/dev/null)
+            form="Snell v$(jq -r '.inbounds[0].version // "-"' "$f" 2>/dev/null)"
+            [[ "$(jq -r '.inbounds[0].version' "$f" 2>/dev/null)" == "5" ]] && \
+                form="$form/obfs=$(jq -r '.inbounds[0].obfs_mode // "none"' "$f" 2>/dev/null)" || \
+                form="$form/mode=$(jq -r '.inbounds[0].mode // "default"' "$f" 2>/dev/null)"
+        elif [[ "$reality_enabled" == "true" ]]; then form="REALITY"
         elif jq -e '.inbounds[0].tls' "$f" >/dev/null 2>&1; then form="TLS"
         else form="裸网(无TLS)"; fi
         printf " ✓ %-14s tag=%-14s 端口=%-6s 形态=%s\n" "$proto" "$tag" "$port" "$form" >&2
@@ -752,11 +761,15 @@ batch_main() {
                 "$(jq -r .public_key "$SB_OUT_DIR/reality-keys.json" 2>/dev/null)" \
                 "$(jq -r '.inbounds[0].tls.reality.short_id[0]' "$f" 2>/dev/null)" >&2
         fi
-        local pw uuid user
+        local pw uuid user psk
         pw=$(jq -r '.inbounds[0].users[0].password // .password // empty' "$f" 2>/dev/null)
         uuid=$(jq -r '.inbounds[0].users[0].uuid // empty' "$f" 2>/dev/null)
+        psk=$(jq -r '.inbounds[0].psk // empty' "$f" 2>/dev/null)
         [[ -n "$pw" ]] && printf "     password=%.24s…\n" "$pw" >&2
         [[ -n "$uuid" ]] && printf "     uuid=%s\n" "$uuid" >&2
+        [[ -n "$psk" ]] && printf "     psk=%.4s… (server v%s / client v%s)\n" "$psk" \
+            "$(jq -r '.inbounds[0].version' "$f" 2>/dev/null)" \
+            "$([[ "$(jq -r '.inbounds[0].version' "$f" 2>/dev/null)" == "5" ]] && echo 4 || echo 6)" >&2
     done
     echo >&2
     [[ ${#ok_list[@]} -gt 0 ]] && printf "%b生成成功:%b %s\n" "$GREEN" "$RESET" "${ok_list[*]}" >&2

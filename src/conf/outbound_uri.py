@@ -16,6 +16,8 @@ schema 基线: sing-box v1.14.1 (SagerNet/sing-box@v1.14.1 option/*.go)
   anytls       server, server_port, password, tls
   shadowtls    server, server_port, version, password, tls
   naive        server, server_port, username, password, tls   (需内核带 cronet)
+  snell        server, server_port, version(4/6), psk(必填), userkey, reuse,
+                network, obfs_mode/obfs_host (v4) 或 mode (v6)
 
 设计约束(对应需求 十二/十三):
   * 每种 scheme 一个独立 parser, 不做"万能 URL 解析器"
@@ -639,6 +641,74 @@ def parse_tuic(uri, name):
     return "tuic", "tuic", name, ob, preview
 
 
+def parse_snell(uri, name):
+    """snell://psk@host:port?version=4|6&obfs_mode=http&obfs_host=&mode=&reuse=1&userkey=#name
+
+    Snell 的分享 URI 没有官方标准, 这里认的是**本面板 snell.sh 生成的形状**
+    (字段名与 sing-box outbound 完全一致)。内核字段是 psk, 不是 password;
+    version 是数字: 服务端 v5 ↔ 客户端 4 (线上格式相同), 服务端 v6 ↔ 客户端 6。
+    """
+    ctx = "snell://"
+    body = uri[len("snell://"):]
+    body, _, query_s = body.partition("?")
+    query = up.parse_qs(query_s) if query_s else {}
+    if "@" not in body:
+        raise UriError("无法解析: 缺少 psk@host:port")
+    userinfo, _, hostport = body.rpartition("@")
+    psk = up.unquote(userinfo)
+    if not psk:
+        raise UriError("无法解析: PSK 为空")
+    host, port = split_hostport(hostport, ctx)
+    host = check_host(host, ctx)
+    port = check_port(port, ctx, default=443)
+
+    vs = (q1(query, "version") or "4").strip()
+    try:
+        ver = int(vs)
+    except ValueError:
+        raise UriError("version 非法: %r (支持 4/6)" % vs)
+    ver = 6 if ver == 6 else 4
+    if ver == 6 and len(psk.encode("utf-8")) < 12:
+        raise UriError("Snell v6 要求 PSK 至少 12 字节 (当前 %d)" % len(psk.encode("utf-8")))
+
+    ob = {"type": "snell", "server": host, "server_port": port,
+          "version": ver, "psk": psk}
+    if ver == 4:
+        om = (q1(query, "obfs_mode") or q1(query, "obfs") or "none").strip().lower()
+        if om in ("http", "tls"):
+            ob["obfs_mode"] = "http"
+            ob["obfs_host"] = q1(query, "obfs_host") or q1(query, "obfs-host") or "bing.com"
+        elif om not in ("", "none"):
+            raise UriError("obfs_mode 非法: %r (支持 none/http)" % om)
+    else:
+        md = (q1(query, "mode") or "default").strip().lower()
+        if md not in ("default", "unshaped", "unsafe-raw"):
+            raise UriError("mode 非法: %r (支持 default/unshaped/unsafe-raw)" % md)
+        ob["mode"] = md
+    uk = q1(query, "userkey")
+    if uk:
+        ob["userkey"] = uk
+    if truthy(q1(query, "reuse")):
+        ob["reuse"] = True
+    nm = (q1(query, "network") or "").strip().lower()
+    if nm in ("tcp", "udp"):
+        ob["network"] = nm
+
+    preview = [
+        ["协议", "Snell v%s (sing-box 原生)" % ("5→4" if ver == 4 else "6")],
+        ["PSK", mask(psk)],
+        ["服务端版本", "5 (线上 v4)" if ver == 4 else "6"],
+    ]
+    if ver == 4 and ob.get("obfs_mode") == "http":
+        preview.append(["obfs", "http / Host=%s" % ob.get("obfs_host")])
+    if ver == 6:
+        preview.append(["mode", ob.get("mode", "default")])
+    if ob.get("userkey"):
+        preview.append(["多用户 userkey", mask(ob["userkey"])])
+    preview.append(["reuse", "开" if ob.get("reuse") else "关"])
+    return "snell", "snell", name, ob, preview
+
+
 # ----------------------------------------------------------------- 派发
 PARSERS = {
     "ss": parse_ss,
@@ -648,9 +718,10 @@ PARSERS = {
     "hysteria2": parse_hysteria2,
     "hy2": parse_hysteria2,
     "tuic": parse_tuic,
+    "snell": parse_snell,
 }
 
-SUPPORTED_SCHEMES = ["ss", "vmess", "vless", "trojan", "hysteria2", "hy2", "tuic"]
+SUPPORTED_SCHEMES = ["ss", "vmess", "vless", "trojan", "hysteria2", "hy2", "tuic", "snell"]
 
 
 def main():

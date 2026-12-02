@@ -274,10 +274,11 @@ ${GREEN}8.${RESET} 添加 Trojan 节点 (TCP+Reality [默认])
 ${GREEN}9.${RESET} 添加 NaiveProxy 节点 (HTTP/2)
 ${GREEN}10.${RESET} 添加 ShadowTLS+v3 节点 (内层 SS-2022)
 ${GREEN}11.${RESET} 全协议一键生成 (batch · 单端口范围 → 零交互)
-${RED}12.${RESET} 清空全部节点 (批量删除 + 吊销所有分享链接)
+${GREEN}12.${RESET} 添加 Snell 节点 (sing-box 原生 v5/v6 · 无 TLS)
+${RED}13.${RESET} 清空全部节点 (批量删除 + 吊销所有分享链接)
 ${GREEN}0.${RESET} 返回主菜单
 ----------------------"
-    read -r -p "请输入选项 [0-12]: " nchoice || { echo; exit 0; }
+    read -r -p "请输入选项 [0-13]: " nchoice || { echo; exit 0; }
     local module
     case "$nchoice" in
         1) module=reality.sh ;;
@@ -291,7 +292,8 @@ ${GREEN}0.${RESET} 返回主菜单
         9) module=naive.sh ;;
         10) module=shadowtls.sh ;;
         11) module=batch.sh ;;
-        12) bash "$SELF_DIR/conf/batch.sh" wipe; return ;;
+        12) module=snell.sh ;;
+        13) bash "$SELF_DIR/conf/batch.sh" wipe; return ;;
         0) return ;;
         *) print_error "无效选项"; return ;;
     esac

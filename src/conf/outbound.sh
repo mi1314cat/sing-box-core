@@ -31,6 +31,7 @@ ob_probe_sample() { # 给出该类型"最小可用"配置, 用于探测内核是
         anytls)      printf '{"outbounds":[{"type":"anytls","tag":"p","server":"127.0.0.1","server_port":1,"password":"x","tls":{"enabled":true,"server_name":"a"}}]}' ;;
         shadowtls)   printf '{"outbounds":[{"type":"shadowtls","tag":"p","server":"127.0.0.1","server_port":1,"version":3,"password":"x","tls":{"enabled":true,"server_name":"a"}}]}' ;;
         naive)       printf '{"outbounds":[{"type":"naive","tag":"p","server":"127.0.0.1","server_port":1,"username":"u","password":"x","tls":{"enabled":true,"server_name":"a"}}]}' ;;
+        snell)       printf '{"outbounds":[{"type":"snell","tag":"p","server":"127.0.0.1","server_port":1,"version":4,"psk":"x"}]}' ;;
         *)           printf '{"outbounds":[{"type":"%s","tag":"p"}]}' "$1" ;;
     esac
 }
@@ -380,6 +381,34 @@ ob_form_naive() {
     echo "{$o}"
 }
 
+ob_form_snell() {
+    local s p ver psk obfs host mode ukey reuse o c
+    echo "  --- Snell 出站 (sing-box 原生) ---" >&2
+    s=$(ob_ask_server); p=$(ob_ask_port)
+    ver=$(ob_ask_optional "  版本 [4=连服务端 v5, 6=连服务端 v6] (默认 4): " "4")
+    case "$ver" in 6) ver=6 ;; *) ver=4 ;; esac
+    psk=$(ob_ask_required "  PSK: ")
+    o="$(ob_base snell "$s" "$p"), \"version\": $ver, \"psk\": $(jstr "$psk")"
+    if [[ "$ver" == "4" ]]; then
+        obfs=$(ob_ask_optional "  obfs [none/http] (默认 none): " "none")
+        obfs=$(printf '%s' "$obfs" | tr 'A-Z' 'a-z')
+        if [[ "$obfs" == "http" ]]; then
+            host=$(ob_ask_optional "  obfs Host (默认 bing.com): " "bing.com")
+            o="$o, \"obfs_mode\": \"http\", \"obfs_host\": $(jstr "$host")"
+        fi
+    else
+        mode=$(ob_ask_optional "  mode [default/unshaped/unsafe-raw] (默认 default): " "default")
+        case "$mode" in unshaped|unsafe-raw) ;; *) mode=default ;; esac
+        o="$o, \"mode\": \"$mode\""
+    fi
+    ukey=$(ob_ask_optional "  userkey (多用户服务端才需要, 留空=不用): " "")
+    [[ -n "$ukey" ]] && o="$o, \"userkey\": $(jstr "$ukey")"
+    if ob_ask_yesno "  启用连接复用 reuse? [y/N]: " n; then
+        o="$o, \"reuse\": true"
+    fi
+    echo "{$o}"
+}
+
 ob_form_direct() { echo '{"type": "direct"}'; }
 # 注意: 不要再提供 "block" 特殊出站。
 # 它属于 sing-box 1.11.0 起的废弃特殊出站(与 "dns" 一起), 官方已改用
@@ -434,6 +463,7 @@ manual_add() {
    4) vmess        5) vless        6) trojan
    7) hysteria2    8) tuic         9) anytls
   10) shadowtls
+  16) snell       (sing-box 原生 v4/v6 出站; 无 TLS)
   控制型 (聚合已有出站, 不需要服务器)
   11) selector    12) urltest
   特殊用途
@@ -468,6 +498,7 @@ MENU
             return 1 ;;
         15) ob_type_ok naive || { print_error "本内核不支持 naive 出站"; return 1; }
             form=$(ob_form_naive) ;;
+        16) form=$(ob_form_snell) ;;
         0|"") return 0 ;;
         *) print_error "无效选项"; return 1 ;;
     esac
@@ -1187,7 +1218,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
         *)
             while true; do
                 print_title "出站管理"
-                echo -e "${CYAN}1)${RESET} 手动添加出站 (socks/http/ss/vmess/vless/trojan/hy2/tuic/anytls/shadowtls + selector/urltest)"
+                echo -e "${CYAN}1)${RESET} 手动添加出站 (socks/http/ss/vmess/vless/trojan/hy2/tuic/anytls/shadowtls/snell + selector/urltest)"
                 echo -e "${CYAN}2)${RESET} 从分享链接添加出站 (ss/vmess/vless/trojan/hy2/tuic)"
                 echo -e "${CYAN}3)${RESET} 列出出站 (脱敏)"
                 echo -e "${CYAN}4)${RESET} 删除出站"
