@@ -301,15 +301,86 @@ for r in recs:
     fi
 }
 
+# ==============================================================
+# 全量分享: JSON (sing-box) 与 YAML (mihomo / Clash.Meta)
+#
+# 两种"全部节点"分享共用同一套公共服务语义 (token / TTL / max_uses),
+# 区别只在内容与 content-type:
+#   all        -> out/sb_client-all.json  (sing-box 客户端)
+#   mihomo-all -> out/sb_client-all.yaml  (M / Clash.Meta 内核)
+#
+# YAML 也必须进 share_refresh_all: 节点增删后由 regen-aggregate 统一刷新,
+# 否则 token 里冻结的是旧节点, M 端永远看不到新节点。
+# ==============================================================
+SB_YAML_SHARE_TAG="mihomo-all"
 
-  # 为聚合配置 (sb_client-all.json) 单独发一个 share token。
-  # create_share 走单节点文件路径 (sb_client-<tag>.json), 聚合产物走不了那条路,
-  # 于是菜单"全量聚合"承诺的 all-share URL 实际上从来没被生成过。
-  # 这里直接对聚合文件发 token, 与单节点链接同一套元数据/消费语义。
+# 生成全量 mihomo YAML (proxies + PROXY/AUTO 组), 数据源是 out/sb_client-*.json
+_sb_gen_merged_yaml() { # <输出 yaml>
+    local out="$1" here
+    here="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
+    [[ -f "$here/to_mihomo.py" ]] || { print_error "缺少 to_mihomo.py, 无法生成 mihomo YAML"; return 1; }
+    local -a jarr=()
+    mapfile -t jarr < <(ls "$SB_OUT_DIR"/sb_client-*.json 2>/dev/null | grep -v 'sb_client-all\.json$' | sort)
+    (( ${#jarr[@]} > 0 )) || { print_error "没有客户端产物 sb_client-*.json (先创建节点)"; return 1; }
+    python3 "$here/to_mihomo.py" --merged "$out" "$SB_ROOT/cert" "${jarr[@]}" || return 1
+    [[ -s "$out" ]] && grep -q '^proxies:' "$out" || { print_error "生成的 mihomo YAML 不完整 (缺 proxies 段)"; return 1; }
+    return 0
+}
 
-# 为聚合配置 (sb_client-all.json) 单独发一个 share token。
-# 与单节点链接同一套元数据/消费语义, 只是内容换成聚合产物。
+# 对任意文件发分享 (不绑定 sb_client-<tag>.json 的命名/一致性校验)
+_sb_create_share_from_file() { # <tag> <file> <type> <content-type> <max_uses> <ttl_hours> [kind]
+    local tag="$1" file="$2" type="$3" ctype="$4" max_uses="$5" ttl="$6" kind="${7:-}"
+    [[ -f "$file" ]] || { print_error "找不到分享内容: $file"; return 1; }
+    [[ "$max_uses" =~ ^[0-9]+$ ]] || { print_error "max_uses 必须是非负整数"; return 1; }
+    [[ "$ttl" =~ ^[0-9]+$ ]] || { print_error "ttl_hours 必须是小时数"; return 1; }
+    local port; port=$(sb_share_ensure)
+    [[ -n "$port" ]] || { print_error "公共分享服务不可用 —— 分享链接暂时发不出去"; return 1; }
 
+    # 同 tag 旧 token 下架 (与 create_share 同一语义: 一个 tag 只保留一个有效链接)
+    local old revoked=0
+    while IFS= read -r old; do
+        [[ -n "$old" ]] || continue
+        (( revoked == 0 )) && echo "  [注意] $tag 已存在旧链接, 重建会让它们立即失效:" >&2
+        echo "    - ${old:0:16}…" >&2
+        _sb_share_api delete --token "$old" >/dev/null 2>&1 && revoked=$((revoked+1))
+    done < <(_sb_share_list | python3 -c '
+import sys, json
+tag = sys.argv[1]
+try: recs = json.load(sys.stdin)
+except Exception: recs = []
+for r in recs:
+    if str((r.get("meta") or {}).get("tag","")) == tag: print(r.get("token",""))
+' "$tag" 2>/dev/null)
+    (( revoked > 0 )) && print_warn "已作废 $revoked 个旧链接"
+
+    local ttl_s=0 rec token url meta
+    [[ "$ttl" -gt 0 ]] && ttl_s=$((ttl * 3600))
+    meta=$(jq -cn --arg t "$tag" --arg k "$kind" '{tag:$t} + (if $k != "" then {kind:$k} else {} end)') || return 1
+    rec=$(_sb_share_api create --type "$type" --content-file "$file" --content-type "$ctype" \
+            --ttl "$ttl_s" --max-uses "$max_uses" --meta "$meta" 2>/dev/null)
+    token=$(printf '%s' "$rec" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("token",""))' 2>/dev/null)
+    [[ -n "$token" ]] || { print_error "公共服务创建分享失败"; return 1; }
+    url="$(share_url_for "$token")"
+    echo "$url" | tee "$SB_OUT_DIR/share_tag-$tag.txt"
+    print_ok "max_uses=$max_uses, 有效期: $([[ "$ttl" -gt 0 ]] && echo "${ttl} 小时" || echo "永久")"
+    return 0
+}
+
+create_all_yaml_share() { # [max_uses=2] [ttl_hours=24]
+    local max_uses="${1:-2}" ttl="${2:-24}" out="$SB_OUT_DIR/sb_client-all.yaml" n
+    _sb_gen_merged_yaml "$out" || return 1
+    n=$(awk '/^proxies:/{p=1;next} p && /^[^[:space:]]/{p=0} p && /^  - name:/{n++} END{print n+0}' "$out" 2>/dev/null)
+    print_ok "已生成 mihomo YAML: $out ($n 个节点)"
+    _sb_create_share_from_file "$SB_YAML_SHARE_TAG" "$out" config \
+        "text/yaml; charset=utf-8" "$max_uses" "$ttl" "mihomo-yaml" || return 1
+    print_info "用法: M/Clash.Meta 的订阅 URL 或 proxy-provider.url; 节点增删后 token 不变, 内容自动刷新"
+    return 0
+}
+
+make_aggregate_share() { # [max_uses] [ttl_hours] — JSON 全量聚合分享
+    gen_full_profile >/dev/null 2>&1 || { print_error "聚合生成失败"; return 1; }
+    create_share "all" "${1:-2}" "${2:-24}"
+}
 
 # 分享内容 = 客户端配置文件的**内容**(公共服务不解析它, 只存字节)。
 #
@@ -318,6 +389,13 @@ for r in recs:
 # 内容变了由 share_refresh_all 主动 PUT 刷新(token/URL 不变)。
 _sb_share_content_file() { # <tag> <输出文件>  0=成功
     local tag="$1" out="$2" src="$SB_OUT_DIR/sb_client-$tag.json"
+    # mihomo 全量 YAML 不是 sb_client-<tag>.json, 每次刷新时重新生成 ——
+    # 否则 share_refresh_all 会把它当成"节点已删"直接下架。
+    if [[ "$tag" == "$SB_YAML_SHARE_TAG" ]]; then
+        _sb_gen_merged_yaml "$out" || return 1
+        grep -q '^proxies:' "$out" 2>/dev/null
+        return $?
+    fi
     [[ -f "$src" ]] || return 1
     cp -f "$src" "$out" || return 1
     grep -q '"outbounds"' "$out" 2>/dev/null
@@ -590,6 +668,12 @@ regen_share() {
     maxu=$(printf '%s' "$rec" | python3 -c 'import sys,json;print(int(json.load(sys.stdin).get("max_uses",1)))' 2>/dev/null)
     [[ -n "$tag" ]] || { print_error "读不到该分享的 tag"; return 1; }
     _sb_share_api delete --token "$tok" >/dev/null 2>&1
+    # YAML 全量分享的内容不是 sb_client-<tag>.json, 必须走 YAML 生成路径,
+    # 否则 create_share 会报"找不到客户端配置"。
+    if [[ "$tag" == "$SB_YAML_SHARE_TAG" ]]; then
+        create_all_yaml_share "${2:-${maxu:-2}}" "${3:-24}"
+        return $?
+    fi
     create_share "$tag" "${2:-${maxu:-1}}" "${3:-24}"
 }
 
@@ -602,6 +686,9 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
             gen_full_profile >/dev/null 2>&1 || { print_error "聚合生成失败 (out/sb_client-*.json 为空?)"; exit 1; }
             shift; create_share "all" "$@"
             ;;
+        create-yaml)
+            # share.sh create-yaml <max_uses> <ttl_hours>: 全量 mihomo YAML 分享
+            shift; create_all_yaml_share "$@" ;;
         regen-aggregate)
             # 这个动词是所有节点增删的**收口点**: 11 个协议脚本在 add/delete 之后
             # 都会调 sb_regen_aggregate -> 这里 (共 22 处), 所以刷新分享内容挂在
@@ -638,6 +725,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
             echo -e "${CYAN}5)${RESET} 禁用/启用 (toggle)"
             echo -e "${CYAN}6)${RESET} 重新生成 token (regen)"
             echo -e "${CYAN}7)${RESET} 切换地址族 (IPv4 / IPv6)"
+            echo -e "${CYAN}8)${RESET} 生成 mihomo YAML 全量分享 (给 M / Clash.Meta 内核)"
             echo -e "${CYAN}0)${RESET} 返回"
             read -r -p "选择: " c
             case "$(clean_input "$c")" in
@@ -663,6 +751,10 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
                 5) list_shares; read -r -p "输入编号/token/tag (回车取消): " t; [[ -n "$t" ]] && toggle_share "$t" ;;
                 6) list_shares; read -r -p "输入编号/token/tag (回车取消): " t; [[ -n "$t" ]] && regen_share "$t" ;;
                 7) sb_menu_addr_family ;;
+                8)
+                    m=$(safe_read "max_uses (0=不限, 回车=2)" "2")
+                    h=$(ttl_prompt)
+                    create_all_yaml_share "$m" "$h" ;;
                 0) break ;;
                 *) print_error "无效选项 $c" ;;
             esac

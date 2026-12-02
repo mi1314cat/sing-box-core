@@ -6,6 +6,7 @@
 #   bash artifacts.sh json [编号]   # 单节点 JSON
 #   bash artifacts.sh yaml  [编号]  # 单节点 YAML
 #   bash artifacts.sh merged        # 全部合并成一份 mihomo YAML
+#   bash artifacts.sh share-yaml    # 生成并分享全量 mihomo YAML (M 内核)
 #   bash artifacts.sh links         # 全部分享链接
 #   bash artifacts.sh path          # 全部文件路径
 # ==============================================================
@@ -61,8 +62,10 @@ view_aggregate() {
     printf "${CYAN}复制路径: %s%b\n" "$f" "$RESET" >&2
     # 菜单承诺 "sb_client-all.json + all-share URL", 但这里原来只 cat 文件,
     # URL 从没被生成过 —— 用户按提示去找分享链接会扑空。
-    # 顺带发一个聚合 share token, 让"全量聚合"名副其实。
-    if declare -F make_aggregate_share >/dev/null 2>&1; then
+    # 直接调 share.sh 的 create-all 子命令: 生成聚合 JSON + 发 token 在同一处,
+    # 不再依赖一个从未定义过的 make_aggregate_share。
+    local here; here="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
+    if [[ -f "$here/share.sh" ]]; then
         local mu tt
         printf "  max_uses (0=不限, 回车=1): " >&2; read -r mu
         mu=$(clean_input "$mu"); [[ -z "$mu" ]] && mu=1
@@ -70,10 +73,10 @@ view_aggregate() {
         tt=$(clean_input "$tt"); [[ -z "$tt" ]] && tt=24
         echo >&2
         print_title "全量分享链接 (客户端 sb-client 菜单3 直接粘这个)"
-        make_aggregate_share "$mu" "$tt" >&2
+        bash "$here/share.sh" create-all "$mu" "$tt" >&2
         echo >&2
     else
-        print_warn "分享模块未加载, 跳过 URL 生成"
+        print_warn "分享模块 share.sh 不存在, 跳过 URL 生成"
     fi
 }
 
@@ -163,6 +166,26 @@ merged_yaml_view() {
     echo >&2
     printf "${CYAN}用法: 整份可直接导入 mihomo/clash; 只换节点的话复制 proxies 段, 其余保留自己的${RESET}\n" >&2
     printf "${CYAN}文件路径: %s%b\n" "$SB_OUT_DIR/sb_client-all.yaml" "$RESET" >&2
+    printf "${CYAN}要给 M 内核发订阅 URL: 回到菜单选 11 (生成并分享 mihomo YAML)%b\n" "$RESET" >&2
+}
+
+# 生成全量 mihomo YAML 并通过公共分享服务发布 (给 M / Clash.Meta 内核用)
+merged_yaml_share() {
+    local here; here="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
+    [[ -f "$here/share.sh" ]] || { print_error "缺少 share.sh, 无法发布分享"; return 1; }
+    merged_yaml || return 1
+    local n; n=$(awk '/^proxies:/{p=1;next} p && /^[^[:space:]]/{p=0} p && /^  - name:/{n++} END{print n+0}' "$SB_OUT_DIR/sb_client-all.yaml" 2>/dev/null)
+    echo >&2
+    printf "${CYAN}已生成 %s (%s 个节点)%b\n" "$SB_OUT_DIR/sb_client-all.yaml" "$n" "$RESET" >&2
+    printf "${CYAN}发布后 M/clash 可直接用该 URL 作订阅 / proxy-provider；节点增删后内容自动刷新，URL 不变。%b\n" "$RESET" >&2
+    local mu tt
+    printf "  max_uses (0=不限, 回车=2): " >&2; read -r mu
+    mu=$(clean_input "$mu"); [[ -z "$mu" ]] && mu=2
+    printf "  有效期小时 (0=永久, 回车=24): " >&2; read -r tt
+    tt=$(clean_input "$tt"); [[ -z "$tt" ]] && tt=24
+    echo >&2
+    print_title "mihomo YAML 全量分享链接"
+    bash "$here/share.sh" create-yaml "$mu" "$tt" >&2
 }
 
 # ---------- 菜单 ----------
@@ -179,8 +202,9 @@ show_menu() {
         echo -e "${CYAN}8)${RESET} 逐个节点生成单节点 mihomo YAML (sb_client-<tag>.yaml)"
         echo -e "${CYAN}9)${RESET} 切换产物地址族 (IPv4 / IPv6)"
         echo -e "${CYAN}10)${RESET} 切换全部产物的 uTLS 指纹 (client-fingerprint)"
+        echo -e "${GREEN}11)${RESET} 生成并分享全量 mihomo YAML (给 M 内核的订阅 URL)"
         echo -e "${CYAN}0)${RESET} 返回"
-        read -r -p "请输入选项 [0-10]: " c || { echo; exit 0; }
+        read -r -p "请输入选项 [0-11]: " c || { echo; exit 0; }
         case "$(clean_input "$c")" in
             1) pick_and_cat "$(json_files)" "JSON" ;;
             2) pick_and_cat "$(yaml_files)" "YAML" ;;
@@ -192,6 +216,7 @@ show_menu() {
             8) single_yaml_view ;;
             9) sb_menu_addr_family ;;
             10) sb_menu_utls_fingerprint ;;
+            11) merged_yaml_share ;;
             0) return ;;
             *) print_error "无效选项" ;;
         esac
@@ -208,6 +233,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
         all)    view_aggregate ;;
         links)  links_all_view ;;
         merged) merged_yaml_view ;;
+        share-yaml|merged-share) merged_yaml_share ;;
         single) single_yaml_view ;;
         path)   path_view ;;
         *)      show_menu ;;

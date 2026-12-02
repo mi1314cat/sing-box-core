@@ -635,7 +635,8 @@ YAML）、`sb_share-*.txt` 与 `sb_links-all.txt`（URI 链接，含 vmess 的 b
 
 ## 客户端产物支持矩阵
 
-产物由 `conf/to_mihomo.py` 生成（菜单 9 → 7 出合并 YAML、→ 8 出全部单节点 YAML）。
+产物由 `conf/to_mihomo.py` 生成（菜单 9 → 7 出合并 YAML、→ 8 出全部单节点 YAML、
+**→ 11 生成并发布全量 mihomo YAML 分享 URL**）。
 下表是把本项目能产出的全部「协议 × TLS 模式 × 传输」组合喂给各内核实测得出的，
 **不是抄文档**：
 
@@ -656,6 +657,21 @@ YAML）、`sb_share-*.txt` 与 `sb_links-all.txt`（URI 链接，含 vmess 的 b
 | NaiveProxy | ✗ | ✗ | ✗ |
 
 **AnyTLS / 普通 TLS 这一格是实测出来的反直觉结论**，下一节展开。
+
+### 全量 mihomo YAML 分享（给 M / Clash.Meta 内核）
+
+菜单 **9 → 11** 会把全部可转换节点合并成一份 `out/sb_client-all.yaml`，并通过
+现有公共分享服务发布成 URL（`Content-Type: text/yaml`）：
+
+```
+http://<服务器>:<分享端口>/share/<token>
+```
+
+- 可以直接作为 M / Clash.Meta 的**订阅 URL**，或 `proxy-providers` 里的 `url`；
+- **节点增删后 token 与 URL 不变**，内容由 `share.sh regen-aggregate` 统一刷新；
+- 订阅型链接建议 `max_uses=0`（不限次数）—— 限次链接在链路超时时也会消耗次数；
+- v6 多用户（`userkey`）节点不会进入 YAML：mihomo 出站尚未实现 userkey；
+- 命令行等价入口：`bash conf/share.sh create-yaml 0 24`。
 
 ---
 
