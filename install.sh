@@ -166,6 +166,62 @@ status_block() {
 # 备份目录路径) 内部使用 —— 往 stdout 打提示会被当成路径的一部分吞掉。
 ewarn(){ printf "${YELLOW}[WARN] %s${PLAIN}\n" "$*" >&2; }
 
+# 原子替换一个可执行脚本: 先写同目录临时文件, 再 rename。
+# bash 是边执行边读脚本文件的, 原地 cp 覆盖一个**正在运行**的脚本会让它读到
+# 半截内容 ("unexpected end of file")。rename 原子, 读者要么看到旧的整个文件,
+# 要么看到新的整个文件。临时文件必须与目标同目录 (同一文件系统) 才能 rename。
+put_atomic() { # $1=源  $2=目标
+    local s="$1" d="$2" t
+    t="$(dirname "$d")/.$(basename "$d").new.$$"
+    cp -f "$s" "$t" 2>/dev/null || { rm -f "$t" 2>/dev/null; return 1; }
+    chmod +x "$t" 2>/dev/null
+    mv -f "$t" "$d" 2>/dev/null   || { rm -f "$t" 2>/dev/null; return 1; }
+    return 0
+}
+
+# ---------- 客户端文件 (V-79) ----------
+# `VERSION` 是 src/ 全部文件的内容哈希, 其中包含 src/client/*。所以
+# "哈希里有的文件" 必须能随热更新落地 —— 否则客户端侧的修复永远送不到
+# 已装机器 (/usr/local/bin/sb-client 一直是旧版), 而版本号坚称"已是最新"。
+#
+# 客户端落点跟服务端完全不同, 按安装布局 (do_client) 分别处理:
+#   src/client/client.sh     -> /usr/local/bin/sb-client
+#   src/client/to_sb.py      -> $CLI_ROOT/share-state/to_sb.py
+#   src/client/sub_server.py -> $CLI_ROOT/share-state/sub_server.py
+# 这两个落点只在"装过客户端"的机器上存在; 纯服务端机器上什么都不做, 也不报错
+# (只有客户端装了才热更客户端 —— 不凭空在服务端机器上创建 /opt/sb-client)。
+sync_client() {
+    local have=0 f
+    SB_CLIENT_HOT=""
+    [[ -f /usr/local/bin/sb-client ]] && have=1
+    [[ -d "$CLI_ROOT/share-state" ]]  && have=1
+    (( have )) || return 0            # 没装客户端: 正常跳过, 不是失败
+
+    [[ -d "$SRC_DIR/src/client" ]] \
+        || { warn "本机装过客户端, 但更新源缺少 src/client, 已中止本次更新"; return 1; }
+
+    if [[ -f /usr/local/bin/sb-client ]]; then
+        [[ -f "$SRC_DIR/src/client/client.sh" ]] \
+            || { warn "更新源缺少 src/client/client.sh, 已中止本次更新"; return 1; }
+        put_atomic "$SRC_DIR/src/client/client.sh" /usr/local/bin/sb-client \
+            || { warn "客户端面板 sb-client 落地失败 (/usr/local/bin 不可写?), 已中止本次更新"; return 1; }
+    fi
+
+    if [[ -d "$CLI_ROOT/share-state" ]]; then
+        for f in to_sb.py sub_server.py; do
+            [[ -f "$SRC_DIR/src/client/$f" ]] \
+                || { warn "更新源缺少 src/client/$f, 已中止本次更新"; return 1; }
+            cp -f "$SRC_DIR/src/client/$f" "$CLI_ROOT/share-state/$f" \
+                || { warn "客户端 $f 落地失败 ($CLI_ROOT/share-state 不可写?), 已中止本次更新"; return 1; }
+        done
+        chmod +x "$CLI_ROOT/share-state/sub_server.py" 2>/dev/null || true
+    fi
+    # 只置标记, 不在这里报成功: 后面 VERSION 还可能写失败, 那时这次更新就是
+    # 失败的, 不能先给用户看一行 "已热更新"。
+    SB_CLIENT_HOT=1
+    return 0
+}
+
 # ---------- 落地: 源码缓存 -> 运行目录 ----------
 # 返回 0 = 每个文件都真正落到了位; 非 0 = 有文件没落地, 调用方**必须**回滚。
 #
@@ -191,6 +247,9 @@ rsync_files() {
     [[ -x "$SRV_ROOT/sing-box.sh" ]] \
         || warn "sing-box.sh 缺少可执行位 (内容已更新, 不影响 bash 调用)"
 
+    # 客户端文件 (哈希里有, 就必须能落地)
+    sync_client || return 1
+
     # ★ VERSION 最后写
     [[ -f "$SRC_DIR/VERSION" ]] \
         || { warn "更新源缺少 VERSION, 已中止本次更新"; return 1; }
@@ -211,6 +270,7 @@ rsync_files() {
     fi
 
     ok "服务端脚本已热更新"
+    [[ -n "${SB_CLIENT_HOT:-}" ]] && ok "客户端脚本已热更新"
     return 0
 }
 
@@ -273,6 +333,18 @@ backup_scripts() {
     if [[ -f "$SRV_ROOT/VERSION" ]]; then
         cp -f "$SRV_ROOT/VERSION" "$b/VERSION" 2>/dev/null || { ewarn "备份 VERSION 失败"; rc=1; }
     fi
+    # 客户端文件 (只有装过客户端的机器才有; 与 sync_client 的落点一一对应)
+    if [[ -f /usr/local/bin/sb-client ]]; then
+        cp -f /usr/local/bin/sb-client "$b/sb-client" 2>/dev/null || { ewarn "备份 sb-client 失败"; rc=1; }
+    fi
+    if [[ -d "$CLI_ROOT/share-state" ]]; then
+        mkdir -p "$b/share-state" 2>/dev/null
+        for f in to_sb.py sub_server.py; do
+            [[ -f "$CLI_ROOT/share-state/$f" ]] || continue
+            cp -f "$CLI_ROOT/share-state/$f" "$b/share-state/$f" 2>/dev/null \
+                || { ewarn "备份 $f 失败"; rc=1; }
+        done
+    fi
     if (( rc != 0 )); then
         # 备份不全 = 回滚不全 = 可能留下"半新"状态。宁可这次不更新。
         ewarn "备份不完整 ($b), 本次不做热更新"
@@ -314,6 +386,18 @@ restore_scripts() {
         # 让下次进门继续走完整更新路径 —— 绝不能留下一个"新的"版本号。
         rm -f "$SRV_ROOT/VERSION" 2>/dev/null || { ewarn "删除新写入的 VERSION 失败"; rc=1; }
     fi
+    # 客户端文件同样回滚
+    if [[ -f "$b/sb-client" ]]; then
+        put_atomic "$b/sb-client" /usr/local/bin/sb-client \
+            || { ewarn "还原 sb-client 失败"; rc=1; }
+    fi
+    if [[ -d "$b/share-state" ]]; then
+        for f in to_sb.py sub_server.py; do
+            [[ -f "$b/share-state/$f" ]] || continue
+            cp -f "$b/share-state/$f" "$CLI_ROOT/share-state/$f" 2>/dev/null \
+                || { ewarn "还原 $f 失败"; rc=1; }
+        done
+    fi
     (( rc == 0 )) || ewarn "回滚不完整, 请按 $b 手工恢复"
     return $rc
 }
@@ -327,11 +411,17 @@ scripts_sane() {
         [[ -f "$f" ]] || continue
         bash -n "$f" 2>/dev/null || return 1
     done
-    for p in "$SRV_ROOT/conf/share_client.py"; do
+    for p in "$SRV_ROOT/conf/share_client.py" \
+             "$CLI_ROOT/share-state/to_sb.py" \
+             "$CLI_ROOT/share-state/sub_server.py"; do
         [[ -f "$p" ]] || continue
         python3 -c "import ast,sys; ast.parse(open(sys.argv[1]).read())" \
             "$p" 2>/dev/null || return 1
     done
+    # 客户端面板也在热更新范围内 (V-79), 语法坏了同样要回滚
+    if [[ -f /usr/local/bin/sb-client ]]; then
+        bash -n /usr/local/bin/sb-client 2>/dev/null || return 1
+    fi
     return 0
 }
 
