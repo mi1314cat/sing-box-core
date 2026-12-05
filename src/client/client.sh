@@ -1169,12 +1169,54 @@ sb_prefix_for_source() { # <来源> <是否 http(s):0|1>
 #
 # 引用面是**先看内核字段语义**再定的范围, 不是把文档里所有字符串替换一遍 ——
 # 后者会顺手改掉 server / server_name / password 里恰好等于 tag 的字符串。
-#   改: outbounds[].tag、outbounds[].detour、selector|urltest 的 outbounds[] 成员、
-#       selector 的 default、route.final、route.rules[].outbound、dns.servers[].detour
-#   不改: route.default_domain_resolver.server / dns.final /
-#       dns.servers[].address_resolver —— 它们指向 **dns 服务器 tag**;
-#       rule_set 的 tag —— 规则集命名空间。与 outbound tag 不同源, 改了反而变成
-#       "引用了不存在的 dns 服务器 / 规则集"。
+#
+# ★ 2026-06 (V-02 复核补充): 现在的范围是照 sing-box v1.14.1 的 option 包逐个
+#   字段核对出来的, 不是凭记忆。判据是 Go struct tag 里的 `reference:"outbound"`
+#   (内核自己声明的"这个字段存的是 outbound tag"), 加上"结构体里嵌了
+#   DialerOptions"的那些 (DialerOptions 的 Detour 就是 reference:"outbound")。
+#
+#   改 (outbound 命名空间):
+#     outbounds[].tag                    节点的定义本身
+#     outbounds[].detour                 DialerOptions.detour (shadowtls 这类链式出站)
+#     outbounds[].default                selector 的默认成员
+#     outbounds[].outbounds[]            selector / urltest 的成员
+#     outbounds[].http_client.detour     HTTPClientOptions 嵌 DialerOptions (1.14 没有这个
+#                                        键, 保留是前瞻: 存在就改, 不存在自然不触发)
+#     route.final
+#     route.rules[].outbound             含 action:"route" 的写法 (同一个 JSON 键)
+#     route.rule_set[].download_detour   1.14 起废弃但仍在解码, 老配置里真实存在
+#     route.rule_set[].http_client.detour  1.14 的 http_client 是对象 (嵌 DialerOptions),
+#                                        不是 tag 字符串 —— 只改它里面的 detour
+#     route.geoip/geosite.download_detour  (遗留字段, 仍在解码)
+#     dns.servers[].detour               DNS 服务器的出站 (LocalDNSServerOptions 嵌 DialerOptions)
+#     dns.rules[].outbound               (遗留字段, schema 里已 omit, 仍在解码)
+#     experimental.clash_api.external_ui_download_detour
+#     endpoints[].detour                 wireguard/tailscale/openvpn/openconnect 全嵌 DialerOptions
+#     services[].detour                  **仅** ccm/ocm/usbip-client: 它们是 DialerOptions /
+#                                        显式 reference:"outbound"; 其余 service (api/derp/
+#                                        resolved/usbip-server...) 的 detour 来自 ListenOptions,
+#                                        存的是 **inbound tag** (reference:"inbound"), 改了会坏
+#     http_clients[].detour              1.14 新顶层 (HTTPClientOptions 嵌 DialerOptions)
+#     ntp.detour                         NTPOptions 嵌 DialerOptions
+#     certificate_providers[].http_client.detour  (acme 的 HTTPClientOptions)
+#
+#   不改 (不同命名空间, 改了才是错):
+#     route.default_domain_resolver / dns.final / dns.servers[].address_resolver
+#         -> **dns 服务器 tag**
+#     rule_set[].tag / route.rules[].rule_set -> **规则集 tag**
+#     inbounds[].detour                  -> **inbound tag** (ListenOptions.Detour 是
+#                                           reference:"inbound"; shadowsocks relay /
+#                                           anytls 这类"入站转交另一个入站"用的)
+#     outbounds[].tls.* / server / server_name / password 等普通字符串
+#         -> 值恰好等于 tag 也不能动
+#
+# ★ 空值保护 (复核实验 rc=5): 真实导入的配置经常**没有** route / dns, 或者把
+#   route.rules / dns.servers 显式写成 null。旧写法先 `(.rules // [])` 判
+#   type=="array" 再 `.rules |= map(...)` —— 判的是"兜底后的数组", 而改的是
+#   null 本身, 于是 jq 直接 "Cannot iterate over null" 退出 5, 整次导入失败。
+#   现在一律用 `(路径 | type) == "array"` 判**真实值**: null / 缺失 / 数组
+#   三种形态都安全跳过或正常改名, 其它字段一个都不碰。
+#
 # 幂等: tag 已经以 "<前缀>-" 开头就原样保留 (与 to_sb.py 的 _prefixed 同一判据),
 # 所以同一来源重复导入不会出现 srv2-srv2-x。
 sb_apply_tag_prefix() { # <文件> <前缀> -> stdout(改写后的 JSON)
@@ -1183,35 +1225,55 @@ sb_apply_tag_prefix() { # <文件> <前缀> -> stdout(改写后的 JSON)
 def ren($m): if . == null then null
               elif (type == "string") and ($m[.] != null) then $m[.]
               else . end;
-($p + "-") as $pre |
+def ren_key($m; $k): if (type == "object") and has($k) then .[$k] |= ren($m) else . end;
+def ren_arr($m): if (type == "object") and (.outbounds | type) == "array"
+                 then .outbounds |= map(ren($m)) else . end;
+def ren_hc($m): if (type == "object") and (.http_client | type) == "object"
+                then .http_client |= ren_key($m; "detour") else . end;
+def ren_service($m):
+  if (type == "object")
+     and (((.type // "") as $t | ["ccm", "ocm", "usbip-client"] | index($t)) != null)
+  then ren_key($m; "detour") else . end;
+# 只有 $root.outbounds 真的是数组时才取 tag 建映射; 不是数组就当没有 outbound
 . as $root
-| ($root.outbounds // []) as $obs
-| ($obs | map(select(type == "object") | .tag | select(type == "string"))) as $old
+| ($p + "-") as $pre
+| (($root.outbounds | if type == "array" then . else [] end)
+   | map(select(type == "object") | .tag | select(type == "string"))) as $old
 | (reduce $old[] as $t ({};
       . + {($t): (if ($t | startswith($pre)) then $t else $pre + $t end)})) as $m
 | $root
-| (if ($root.outbounds != null) and ((($root.outbounds) | type) == "array") then
-     .outbounds |= map(
-       if type == "object" then
-           (if has("tag") then .tag |= ren($m) else . end)
-         | (if has("detour") then .detour |= ren($m) else . end)
-         | (if has("default") then .default |= ren($m) else . end)
-         | (if has("outbounds") and ((.outbounds | type) == "array")
-            then .outbounds |= map(ren($m)) else . end)
-       else . end)
+| (if (.outbounds | type) == "array" then
+     .outbounds |= map(ren_key($m; "tag") | ren_key($m; "detour")
+                        | ren_key($m; "default") | ren_arr($m) | ren_hc($m))
    else . end)
-| (if ((.route? // null) | type) == "object" then
-     .route |= ((if has("final") then .final |= ren($m) else . end)
-              | (if ((.rules? // []) | type) == "array" then
-                   .rules |= map(if (type == "object") and has("outbound")
-                                  then .outbound |= ren($m) else . end)
-                 else . end))
+| (if (.route | type) == "object" then
+     .route |= (ren_key($m; "final")
+              | (if (.rules | type) == "array"
+                 then .rules |= map(ren_key($m; "outbound")) else . end)
+              | (if (.rule_set | type) == "array"
+                 then .rule_set |= map(ren_key($m; "download_detour") | ren_hc($m))
+                 else . end)
+              | (if (.geoip | type) == "object"
+                 then .geoip |= ren_key($m; "download_detour") else . end)
+              | (if (.geosite | type) == "object"
+                 then .geosite |= ren_key($m; "download_detour") else . end))
    else . end)
-| (if ((.dns? // null) | type) == "object"
-      and (((.dns.servers // []) | type) == "array") then
-     .dns.servers |= map(if (type == "object") and has("detour")
-                         then .detour |= ren($m) else . end)
+| (if (.dns | type) == "object" then
+     .dns |= ((if (.servers | type) == "array"
+               then .servers |= map(ren_key($m; "detour") | ren_hc($m)) else . end)
+            | (if (.rules | type) == "array"
+               then .rules |= map(ren_key($m; "outbound")) else . end))
    else . end)
+| (if (.experimental | type) == "object"
+      and ((.experimental.clash_api // null) | type) == "object"
+   then .experimental.clash_api |= ren_key($m; "external_ui_download_detour")
+   else . end)
+| (if (.endpoints | type) == "array" then .endpoints |= map(ren_key($m; "detour")) else . end)
+| (if (.services | type) == "array" then .services |= map(ren_service($m)) else . end)
+| (if (.http_clients | type) == "array" then .http_clients |= map(ren_key($m; "detour")) else . end)
+| (if (.ntp | type) == "object" then .ntp |= ren_key($m; "detour") else . end)
+| (if (.certificate_providers | type) == "array"
+   then .certificate_providers |= map(ren_hc($m)) else . end)
 JQ
 )
     jq --arg p "$2" "$prog" "$1"
