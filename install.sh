@@ -179,6 +179,84 @@ put_atomic() { # $1=源  $2=目标
     return 0
 }
 
+# ---------- kctl.sh: 仓库根的分发文件, 装在**安装根**而不是 src 下 (V-00) ----------
+#
+# 独立复核结论 (Beam Contributor): mihomo (b17a14c) 与 xray (9ae8e8f) 都已经把
+# 仓库根的 kctl.sh 纳入安装/升级链, **只有 sing-box 没有** —— rsync_files 只发
+# src/conf/.、src/sing-box.sh、VERSION, 仓库根的 kctl.sh 从不落到 $SRV_ROOT。
+# 后果不是"少个文件": PCC 的 kernelcli 在这台机器上找不到 kctl, Core CLI 通道
+# 整条不可用 (V-00 对 sing-box 一直没关)。
+#
+# kctl.sh 不能照抄其它文件的落地方式, 三条是硬约束:
+#   1) 不能原地 `cp -f` 覆盖: 它可能**正被 PCC 调用** (bash 边读边执行), 覆盖
+#      一半就等于给对面一个截断的脚本 —— 必须同目录临时文件 + rename(2)。
+#   2) 失败绝不能让安装/更新失败: kctl 是可选通道, 面板和内核都不依赖它。
+#   3) 失败绝不删已存在的旧 kctl: 装不上新的就留着旧的, 不能"新旧都没有"。
+# 落地前过两道闸: bash -n (语法) + shebang (内容), 挡住 HTML 错误页/半截包。
+KCTL_FILE="kctl.sh"
+KCTL_MODE="0755"
+
+kctl_land(){ # $1=源文件 $2=安装根 -> 0 落地成功 / 1 没落成 (调用方只 warn)
+    local src="${1:-}" root="${2:-}" dest tmp
+    [[ -n "${root:-}" && -f "$src" ]] || return 1
+    bash -n "$src" 2>/dev/null \
+        || { warn "$KCTL_FILE 语法检查未通过, 保留已安装的旧版本"; return 1; }
+    [[ "$(head -c 64 "$src" 2>/dev/null | head -1)" == "#!"* ]] \
+        || { warn "$KCTL_FILE 内容不像脚本 (缺 shebang), 保留已安装的旧版本"; return 1; }
+    mkdir -p "$root" 2>/dev/null \
+        || { warn "$KCTL_FILE 安装失败 ($root 建不出来), 保留已安装的旧版本"; return 1; }
+    dest="$root/$KCTL_FILE"
+    # 已经一模一样就别再落一遍 (每次进面板/每次热更新都会走到这里, 白白刷一行
+    # "已就位" 只会让真正发生的变化被淹掉)。顺手把权限修回 0755。
+    if [[ -f "$dest" ]] && cmp -s "$src" "$dest" 2>/dev/null; then
+        [[ -x "$dest" ]] || chmod "$KCTL_MODE" "$dest" 2>/dev/null
+        return 0
+    fi
+    tmp="$root/.$KCTL_FILE.new.$$"
+    cp -f "$src" "$tmp" 2>/dev/null \
+        || { rm -f "$tmp" 2>/dev/null; warn "$KCTL_FILE 写入失败, 保留已安装的旧版本"; return 1; }
+    chmod "$KCTL_MODE" "$tmp" 2>/dev/null \
+        || { rm -f "$tmp" 2>/dev/null; warn "$KCTL_FILE 设权限失败, 保留已安装的旧版本"; return 1; }
+    mv -f "$tmp" "$dest" 2>/dev/null \
+        || { rm -f "$tmp" 2>/dev/null; warn "$KCTL_FILE 落地失败, 保留已安装的旧版本"; return 1; }
+    ok "kctl 已就位: $dest  (bash kctl.sh version --json)"
+    return 0
+}
+
+# 把 kctl.sh 落到安装根。源优先级与其它文件一致:
+#   1) 本地源码缓存 $SRC_DIR/kctl.sh —— 三条取码路径 (git clone / git reset /
+#      tarball 整包解压) 都是整仓落地, 所以这一份就是"整包/逐文件都覆盖"的落点;
+#   2) 缓存里没有 (老镜像的整包没带这个文件) 时, 按仓库根裸文件再拉一次。
+# 无论如何都只用退出码告诉调用方, 不 die。
+kctl_sync(){ # $1=安装根 -> 0 落地成功 / 1 没落成
+    local root="${1:-}" tmp
+    if [[ -f "$SRC_DIR/$KCTL_FILE" ]]; then
+        kctl_land "$SRC_DIR/$KCTL_FILE" "$root"
+        return $?
+    fi
+    tmp="$(mktemp)" || return 1
+    # 超时压到 30s: 这条回退只在"老镜像整包里没带 kctl"时才会走, 不能因为它
+    # 让每次进面板都干等满 60 秒。
+    if curl -fsSL --connect-timeout 8 --max-time 30 -H 'Cache-Control: no-cache' \
+         "$REPO/raw/refs/heads/main/$KCTL_FILE" -o "$tmp" 2>/dev/null && [[ -s "$tmp" ]]; then
+        kctl_land "$tmp" "$root"
+        local rc=$?
+        rm -f "$tmp" 2>/dev/null
+        return $rc
+    fi
+    rm -f "$tmp" 2>/dev/null
+    warn "$KCTL_FILE 拉取失败, 本次跳过 (已安装的旧版本原样保留)"
+    return 1
+}
+
+# 只用本地缓存刷新 (不联网)。面板里的「更新管理脚本」会把 $SRC_DIR reset 到最新,
+# 但面板是独立进程、只拷 src/**, 碰不到仓库根的 kctl.sh —— 所以退出面板后由
+# 这里补一次。面板没更新过时 $SRC_DIR 与已装版本一致, 这次 reload 是幂等的空转。
+kctl_refresh(){ # 0=已刷新或本来就一致 / 1=刷新失败(只 warn, 不返回给调用方)
+    [[ -f "$SRC_DIR/$KCTL_FILE" ]] || return 0
+    kctl_land "$SRC_DIR/$KCTL_FILE" "$SRV_ROOT"
+}
+
 # ---------- 客户端文件 (V-79) ----------
 # `VERSION` 是 src/ 全部文件的内容哈希, 其中包含 src/client/*。所以
 # "哈希里有的文件" 必须能随热更新落地 —— 否则客户端侧的修复永远送不到
@@ -249,6 +327,11 @@ rsync_files() {
 
     # 客户端文件 (哈希里有, 就必须能落地)
     sync_client || return 1
+
+    # kctl.sh (V-00): 它不在 src/ 下, 上面的 cp 一个都覆盖不到 —— 必须单独原子
+    # 落地。**失败只 warn**: kctl 是可选通道, 不能因为它让整次热更新回滚;
+    # 落地失败时旧 kctl 原样保留 (kctl_land 从不先删旧文件)。
+    kctl_sync "$SRV_ROOT" || true
 
     # ★ VERSION 最后写
     [[ -f "$SRC_DIR/VERSION" ]] \
@@ -333,6 +416,12 @@ backup_scripts() {
     if [[ -f "$SRV_ROOT/VERSION" ]]; then
         cp -f "$SRV_ROOT/VERSION" "$b/VERSION" 2>/dev/null || { ewarn "备份 VERSION 失败"; rc=1; }
     fi
+    # kctl.sh 也不在 src/ 下 —— 只备份 src 就等于"它永远不会被回滚"。
+    # ★ 它失败**不**计入 rc: kctl 是可选通道, 不能因为备份不了它就不更新面板。
+    if [[ -f "$SRV_ROOT/$KCTL_FILE" ]]; then
+        cp -f "$SRV_ROOT/$KCTL_FILE" "$b/$KCTL_FILE" 2>/dev/null \
+            || ewarn "备份 $KCTL_FILE 失败 (回滚时它将保持更新后的版本)"
+    fi
     # 客户端文件 (只有装过客户端的机器才有; 与 sync_client 的落点一一对应)
     if [[ -f /usr/local/bin/sb-client ]]; then
         cp -f /usr/local/bin/sb-client "$b/sb-client" 2>/dev/null || { ewarn "备份 sb-client 失败"; rc=1; }
@@ -386,6 +475,13 @@ restore_scripts() {
         # 让下次进门继续走完整更新路径 —— 绝不能留下一个"新的"版本号。
         rm -f "$SRV_ROOT/VERSION" 2>/dev/null || { ewarn "删除新写入的 VERSION 失败"; rc=1; }
     fi
+    # kctl.sh 跟着一起回滚: 新版 kctl 配旧版面板会出现"调用了旧面板没有的子命令"。
+    # 更新前本来就没有 kctl (本 commit 之前装的老机器) 时**不清掉**刚装上的那份 ——
+    # 它是这个功能唯一的入口, 删掉等于把 CLI 通道又关回去。
+    if [[ -f "$b/$KCTL_FILE" ]]; then
+        kctl_land "$b/$KCTL_FILE" "$SRV_ROOT" >/dev/null 2>&1 \
+            || ewarn "还原 $KCTL_FILE 失败 (旧版本可直接用: $b/$KCTL_FILE)"
+    fi
     # 客户端文件同样回滚
     if [[ -f "$b/sb-client" ]]; then
         put_atomic "$b/sb-client" /usr/local/bin/sb-client \
@@ -430,7 +526,11 @@ auto_update() {
     local rc=0 t0=$SECONDS
     fetch_soft || rc=$?
     case $rc in
-        10) return 10 ;;
+        10) # 老机器 (本功能之前装的) 根本没有 kctl —— 它的版本号早就等于远端,
+            # 永远等不到"有更新"那一天, CLI 通道也就永远是断的。所以"已是最新"
+            # 这条路径必须单独补一次, 而且失败只 warn。
+            [[ -f "$SRV_ROOT/$KCTL_FILE" ]] || kctl_sync "$SRV_ROOT" || true
+            return 10 ;;
         2)  warn "暂时连不上 GitHub, 这次跳过更新 (不影响使用)"; return 2 ;;
         3)  warn "获取新版时出错, 已保留本地版本"; return 1 ;;
     esac
@@ -480,6 +580,9 @@ do_server() {
     cp -rf "$SRC_DIR/src/conf/." "$SRV_ROOT/conf/" || die "模块复制失败"
     cp -f "$SRC_DIR/src/sing-box.sh" "$SRV_ROOT/" || die "面板复制失败"
     chmod +x "$SRV_ROOT/sing-box.sh" "$SRV_ROOT/conf/"*.sh 2>/dev/null
+    # 首次安装: 仓库根的 kctl.sh (V-00)。失败只 warn —— 不能因为一个可选通道
+    # 让整套安装失败; 它也不在 src/ 下, 上面的 cp 覆盖不到。
+    kctl_sync "$SRV_ROOT" || true
     ok "项目文件"
     if [[ ! -x "$SRV_ROOT/sing-box" ]]; then
         info "正在安装 Sing-box 内核..."
@@ -578,6 +681,9 @@ EOF
     echo "--------------------------------"
     read -r -p "按回车进入管理面板..." _
     SB_ROOT="$SRV_ROOT" bash "$SRV_ROOT/sing-box.sh"
+    # 面板里的「更新管理脚本」只会拷 src/**, 碰不到仓库根的 kctl.sh。面板退出后
+    # 用它的源码缓存补一次 (不联网), 让 kctl 与刚更新的面板同版本。
+    kctl_refresh || true
 }
 
 do_client() {
@@ -661,6 +767,8 @@ existing() {
     [[ $rc -eq 10 ]] && ok "当前已是最新版本"
     echo
     SB_ROOT="$SRV_ROOT" bash "$SRV_ROOT/sing-box.sh"
+    # 同 do_server 结尾: 面板内「更新管理脚本」之后, kctl 在这里跟上 (不联网)。
+    kctl_refresh || true
 }
 
 if [[ -d /run/systemd/system ]] && systemctl is-active sing-box >/dev/null 2>&1 \
