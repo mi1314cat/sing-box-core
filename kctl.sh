@@ -186,7 +186,26 @@ print(json.dumps({
                            "reason": None if b(lst) else "未安装客户端组件"},
     "client.import":      {"supported": b(imp), "since": 1 if b(imp) else None,
                            "modes": ["url", "file"] if b(imp) else [],
-                           "reason": None if b(imp) else "未安装客户端组件"},
+                           "reason": None if b(imp) else "未安装客户端组件",
+                           # V-02: 导入时给**全部**节点 tag 施加同一个显式前缀
+                           # (原生 sing-box JSON 与需转换的外部订阅同一套), 并把该
+                           # 前缀原样写进台账 (不再从 tag 首段反推)。前缀不同 ->
+                           # 文件名不同 -> 不同来源互不覆盖, 且 client remove
+                           # --source-id 只删该前缀下的 node-<prefix>-*。
+                           "isolated": True if b(imp) else False,
+                           "isolation": (
+                               "每个导入来源在导入时把本次前缀 (SB_SUBS_PREFIX / --prefix, "
+                               "必填) 施加到全部节点 tag 上: 原生 sing-box JSON 与需要转换的"
+                               "外部订阅同一套, 且对 tag 的引用面 (outbounds[].detour、"
+                               "selector/urltest 的 outbounds[]、selector.default、"
+                               "route.final、route.rules[].outbound、dns.servers[].detour) "
+                               "同步改名; 已带该前缀的 tag 原样保留 (幂等, 重复导入不会出现"
+                               " prefix-prefix-x)。节点落盘为 nodes/node-<prefix>-<tag>.json, "
+                               "subscriptions.json 记录的 prefix 就是这个前缀本身, 因此 "
+                               "kctl.sh client remove --source-id 只删该来源的节点、不波及其它"
+                               "来源。route.default_domain_resolver / dns.final / rule_set "
+                               "指向 dns 与规则集命名空间, 与 outbound tag 不同源, 不改名。"
+                           ) if b(imp) else None},
     "client.remove":      {"supported": b(rem), "since": 1 if b(rem) else None,
                            "reason": None if b(rem) else "未安装客户端组件"},
     "client.check":       {"supported": b(rem), "since": 1 if b(rem) else None,
@@ -337,18 +356,19 @@ cmd_client_import() {
     esac
   done
   [[ -n "$url" || -n "$file" ]] || _json_fail INVALID_ARGUMENT "必须给 --url 或 --file" "null" 2
-  # 本项目的前缀隔离与订阅登记**只对 http(s) 来源生效**（client.sh:1177 起，
-  # 前缀逻辑在 `if [[ "$src" =~ ^https?:// ]]` 分支内）。
-  # 本地文件导入既不前缀也不登记台账 → 会产生"无法按来源删除"的节点，
-  # 且可能与其他来源重名。这里如实拒绝，而不是假装支持。
-  if [[ -n "$file" && -z "$url" ]]; then
-    _json_fail UNSUPPORTED \
-      "sing-box 的本地文件导入不做前缀隔离、也不登记订阅台账，会产生无法按来源删除的节点；请改用 --url（PCC 可先自行落盘再起本地 HTTP 供给，或直接传订阅地址）" \
-      "{\"hint\": \"use --url\"}" 3
-  fi
+  # --file 与 --url 现在走同一条隔离路径（V-02）：client.sh 的 add_node 对**所有**
+  # 来源都施加同一个显式前缀，并把该前缀原样登记进 subscriptions.json
+  # （本地来源 kind="file"，url 记来源路径，便于「更新」按同一路径重导）。
+  # 因此不再拒绝本地文件，只要求前缀非空（PCC 调用方总是显式传 --prefix/--source-id）。
   local src="${url:-$file}"
   # source-id 即前缀（本项目以 prefix 作为来源命名空间）
   [[ -z "$prefix" && -n "$sid" ]] && prefix="$sid"
+  if [[ -z "$prefix" && -n "$file" ]]; then
+    # 本地文件没有 URL 可猜前缀 → 用文件名(去扩展名)当默认值。
+    prefix="$(basename "$file")"
+    prefix="${prefix%.*}"
+    prefix="$(printf '%s' "$prefix" | sed -E 's#[^A-Za-z0-9._-]#-#g' | cut -c1-24)"
+  fi
   [[ -z "$prefix" ]] && prefix="$(printf '%s' "$src" | sed -E 's#^https?://##; s#[/:?&=].*$##; s#[^A-Za-z0-9._-]#-#g' | cut -c1-24)"
   [[ -n "$prefix" ]] || _json_fail INVALID_ARGUMENT "无法推导前缀，请用 --prefix 指定" "null" 2
 
