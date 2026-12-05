@@ -1120,6 +1120,132 @@ _sb_fetch_err() { # <状态码>
     return 0
 }
 
+# ---------- 导入前缀: 所有来源同一套口径 ----------
+# tag 会变成 nodes/node-<tag>.json 的**文件名**, 还会进 Clash API 的节点名:
+# 空格 / 斜杠 / 中文 / emoji 会把路径、glob、文件名一起弄坏。
+# 字符集与 to_sb.py --prefix、subs_guess_prefix 保持一致。
+sb_prefix_sanitize() { # <原始前缀> -> stdout (已清洗)
+    printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '-' | sed 's/^-*//;s/-*$//' | cut -c1-24
+}
+
+# 本次导入该用哪个前缀。stdout = 前缀(可能为空串); 返回 1 = 需要前缀却拿不到。
+# 优先级(从硬到软):
+#   1) 调用方显式指定 (SB_SUBS_PREFIX / kctl.sh --prefix) —— 最高, 不做任何猜测;
+#   2) 台账里**这条来源**已登记的前缀 —— 重复导入 / 「更新」必须沿用同一个前缀,
+#      否则这次是 srv2-x、上次是 srv1-x: 节点数翻倍, 旧的一批还永远删不掉
+#      (「更新」时只会清理本次前缀下的旧节点);
+#   3) http(s) 来源且没有以上两者: 交互询问 (默认值由 URL 猜, 与转换分支同一套);
+#   4) 非 http 来源 (本地文件 / 节点 URI) 且调用方没指定: 不给前缀,
+#      保持"本地文件不加前缀"的既有行为。
+sb_prefix_for_source() { # <来源> <是否 http(s):0|1>
+    local src="$1" is_url="$2" pre="" guess=""
+    if [[ -n "${SB_SUBS_PREFIX:-}" ]]; then
+        pre=$(sb_prefix_sanitize "$SB_SUBS_PREFIX")
+        [[ -n "$pre" ]] && { printf '%s' "$pre"; return 0; }
+        print_err "SB_SUBS_PREFIX 清洗后为空 (只保留 A-Za-z0-9._-), 拒绝导入"
+        return 1
+    fi
+    pre=$(jq -r --arg u "$src" '[(.subs//[])[]|select(.url==$u)|.prefix//empty]|first//empty' \
+          "$SUBS_FILE" 2>/dev/null | head -1)
+    [[ -n "$pre" ]] && { sb_prefix_sanitize "$pre"; return 0; }
+    (( is_url )) || { return 0; }   # 本地来源: 不加前缀 (行为不变)
+    guess=$(subs_guess_prefix "$src")
+    if ! read -r -p "  这条订阅的节点名前缀 (默认 $guess): " pre; then
+        print_err "读不到节点名前缀: stdin 不可用（非交互 / </dev/null）, 而这条来源还没有前缀"
+        print_err "  原生 JSON 不加前缀会和别的服务器/订阅的节点重名 —— 重名即静默覆盖,"
+        print_err "  按来源删除时还会连带删掉别人的节点; 所以这里不替你猜"
+        print_err "  非交互调用请显式指定: SB_SUBS_PREFIX=<前缀> bash sb-client add <来源>"
+        return 1
+    fi
+    pre="${pre// /}"
+    [[ -n "$pre" ]] || pre="$guess"
+    sb_prefix_sanitize "$pre"
+    return 0
+}
+
+# 给一份原生配置的**全部 outbound tag** 加同一个前缀, 并同步改写指向它们的引用。
+# 这是"按来源隔离"的核心: tag 加上来源命名空间后, 两台服务器即使产生完全同名的
+# 节点 (都叫 SB-vless01-TLS) 也不会互相覆盖。
+#
+# 引用面是**先看内核字段语义**再定的范围, 不是把文档里所有字符串替换一遍 ——
+# 后者会顺手改掉 server / server_name / password 里恰好等于 tag 的字符串。
+#   改: outbounds[].tag、outbounds[].detour、selector|urltest 的 outbounds[] 成员、
+#       selector 的 default、route.final、route.rules[].outbound、dns.servers[].detour
+#   不改: route.default_domain_resolver.server / dns.final /
+#       dns.servers[].address_resolver —— 它们指向 **dns 服务器 tag**;
+#       rule_set 的 tag —— 规则集命名空间。与 outbound tag 不同源, 改了反而变成
+#       "引用了不存在的 dns 服务器 / 规则集"。
+# 幂等: tag 已经以 "<前缀>-" 开头就原样保留 (与 to_sb.py 的 _prefixed 同一判据),
+# 所以同一来源重复导入不会出现 srv2-srv2-x。
+sb_apply_tag_prefix() { # <文件> <前缀> -> stdout(改写后的 JSON)
+    local prog
+    prog=$(cat <<'JQ'
+def ren($m): if . == null then null
+              elif (type == "string") and ($m[.] != null) then $m[.]
+              else . end;
+($p + "-") as $pre |
+. as $root
+| ($root.outbounds // []) as $obs
+| ($obs | map(select(type == "object") | .tag | select(type == "string"))) as $old
+| (reduce $old[] as $t ({};
+      . + {($t): (if ($t | startswith($pre)) then $t else $pre + $t end)})) as $m
+| $root
+| (if ($root.outbounds != null) and ((($root.outbounds) | type) == "array") then
+     .outbounds |= map(
+       if type == "object" then
+           (if has("tag") then .tag |= ren($m) else . end)
+         | (if has("detour") then .detour |= ren($m) else . end)
+         | (if has("default") then .default |= ren($m) else . end)
+         | (if has("outbounds") and ((.outbounds | type) == "array")
+            then .outbounds |= map(ren($m)) else . end)
+       else . end)
+   else . end)
+| (if ((.route? // null) | type) == "object" then
+     .route |= ((if has("final") then .final |= ren($m) else . end)
+              | (if ((.rules? // []) | type) == "array" then
+                   .rules |= map(if (type == "object") and has("outbound")
+                                  then .outbound |= ren($m) else . end)
+                 else . end))
+   else . end)
+| (if ((.dns? // null) | type) == "object"
+      and (((.dns.servers // []) | type) == "array") then
+     .dns.servers |= map(if (type == "object") and has("detour")
+                         then .detour |= ren($m) else . end)
+   else . end)
+JQ
+)
+    jq --arg p "$2" "$prog" "$1"
+}
+
+# 某个来源前缀下的节点文件数。台账的 nodes 字段必须用这个数, 不能用全量:
+# 两台服务器各 2 个节点时写 "4", kctl client list 的 declared/found 就对不上,
+# 看起来像"少了节点"。
+sb_prefix_node_count() { # <前缀>
+    local n=0 f
+    for f in "$CLIENT_NODE_DIR"/node-"$1"-*.json; do [[ -f "$f" ]] && n=$((n+1)); done
+    printf '%s' "$n"
+}
+
+# 非 http 来源 (本地文件 / 节点 URI) 的台账登记。
+# 没有订阅地址可"更新", 但**必须**登记: 前缀是"按来源隔离 / 按来源删除"的唯一
+# 锚点 (kctl.sh client remove --source-id、订阅管理的删节点都靠它找节点)。
+# url 字段填来源本身, 这样「更新」还能按同一个路径重新导入。
+sb_register_file_source() { # <来源> <前缀>
+    local src="$1" pre="$2" old
+    [[ -n "$pre" ]] || return 1
+    subs_file_init
+    # 同一个前缀只允许一条记录 (与 subs_register 的 http 路径同一套去重)。
+    old=$(jq -r --arg p "$pre" '[(.subs//[])[]|select(.prefix==$p)|.id]|first//empty' \
+          "$SUBS_FILE" 2>/dev/null | head -1)
+    [[ -n "$old" ]] && subs_del "$old"
+    subs_put "$(jq -n --arg id "local-$(printf '%s' "$pre" | md5sum | cut -c1-10)" \
+        --arg url "$src" --arg pre "$pre" --arg nm "$pre" \
+        --argjson n "$(sb_prefix_node_count "$pre")" --arg ts "$(date -Is)" \
+        '{id:$id,name:$nm,prefix:$pre,url:$url,kind:"file",nodes:$n,added_at:$ts}')"
+    print_msg "已登记本地来源「$pre」($(sb_prefix_node_count "$pre") 个节点)"
+    return 0
+}
+
 # ---------- add: share URL / 本地文件导入 ----------
 add_node() {
     local src="$1"
@@ -1127,6 +1253,9 @@ add_node() {
     # 本次导入的节点 tag, 供后面反推订阅前缀。必须在每次 add_node 开头清空 ——
     # 否则上一批的 tag 会混进来, 前缀取错。
     IMPORTED_TAGS=""
+    # 本次导入**真正施加**的前缀。登记台账时用它, 不再从 tag 首段反推
+    # (反推在两台服务器都产 SB-* 时会双双得到 "SB", 后一次登记覆盖前一次)。
+    IMPORT_PREFIX=""
     local tmp; tmp=$(mktemp "$CLIENT_ROOT/share-state/.import.XXXXXX.json")
     if [[ "$src" =~ ^https?:// ]]; then
         # 拉分享链接同样会卡: 服务端在境外/被墙时直连就是干等 30 秒超时。
@@ -1156,11 +1285,20 @@ add_node() {
         cp "$src" "$tmp" || { rm -f "$tmp"; print_err "无法读取 $src"; return 1; }
         export IF_SOURCE="$src"
     fi
+    # 0 字节的产物必须当场说清楚。否则它掉进"格式识别"→ 转换器 → 报
+    # "无法识别的订阅格式", 用户会去怀疑订阅内容, 而实际上是文件/链接是空的。
+    if [[ ! -s "$tmp" ]]; then
+        rm -f "$tmp"
+        print_err "导入内容为空（0 字节）, 没有可导入的节点"
+        return 1
+    fi
+
     # ---- 格式识别 ----
     # 自家 share 返回的就是 sing-box JSON, 内核直接认; 别人的订阅五花八门
     # (base64 包着的 vless://、mihomo YAML ...), 得先转一道。
     # 不转直接喂内核必然失败, 而报的是 "decode config" —— 用户完全看不出
     # 自己拉到的其实是另一种格式。
+    local native_json=0
     if ! "$CLIENT_BIN" check -c "$tmp" >/dev/null 2>&1 && ! "$CLIENT_BIN" check "$tmp" >/dev/null 2>&1; then
         if [[ ! -s "$SB_TO_SB" ]]; then
             rm -f "$tmp"
@@ -1174,7 +1312,10 @@ add_node() {
         # 不加前缀就会和我们自己的节点重名 —— 而重名的后果是静默覆盖旧的、
         # 面板还报 [OK] 已导入。用户可以自己指定, 回车用猜出来的。
         local prefix="" sp
-        if [[ "$src" =~ ^https?:// ]]; then
+        # 前缀对**所有**来源都成立, 不只是 http: 调用方显式给了 SB_SUBS_PREFIX
+        # 就走它 (kctl.sh 的 client import 一直是这么调的, 包括本地文件与单节点
+        # URI)。本地来源又没显式指定时仍然不加前缀 —— 交互式既有行为不变。
+        if [[ "$src" =~ ^https?:// || -n "${SB_SUBS_PREFIX:-}" ]]; then
             local guess; guess=$(subs_guess_prefix "$src")
             if [[ -n "${SB_SUBS_PREFIX:-}" ]]; then
                 sp="$SB_SUBS_PREFIX"
@@ -1194,7 +1335,7 @@ add_node() {
                 sp="${sp// /}"
                 [[ -z "$sp" ]] && sp="$guess"
             fi
-            sp=$(printf '%s' "$sp" | tr -c 'A-Za-z0-9._-' '-' | sed 's/^-*//;s/-*$//' | cut -c1-24)
+            sp=$(sb_prefix_sanitize "$sp")
             [[ -n "$sp" ]] || sp="$guess"
             prefix="$sp"
         fi
@@ -1207,7 +1348,14 @@ add_node() {
         python3 "$SB_TO_SB" "${cargs[@]}" > "$conv" 2>"$cerr"
         local rep; rep=$(cat "$cerr" 2>/dev/null)
         if [[ ! -s "$conv" ]] || [[ "$(jq '.outbounds|length' "$conv" 2>/dev/null || echo 0)" == "0" ]]; then
-            rm -f "$tmp"; print_err "无法识别的订阅格式"
+            # 看着像 JSON 却解析不了 → 直说"不是合法 JSON", 别再让用户对着
+            # "无法识别的订阅格式"去怀疑订阅本身: 这份产物是坏的, 不是格式陌生。
+            local jhint=""
+            if [[ "$(head -c 512 "$tmp" 2>/dev/null | tr -d '[:space:]' | cut -c1)" == "{" ]]; then
+                jq -e . "$tmp" >/dev/null 2>&1 \
+                    || jhint="（内容以 { 开头, 但不是合法的 JSON —— 产物可能被截断/拼接坏了）"
+            fi
+            rm -f "$tmp"; print_err "无法识别的订阅格式${jhint}"
             [[ -n "$rep" ]] && print_msg "${rep}"
             return 1
         fi
@@ -1227,6 +1375,9 @@ add_node() {
             printf '%s' "$rep" | sed -n 's/^\[to_sb\] //p' | cut -c1-400 | sed 's/^/    /' >&2
         fi
         mv -f "$conv" "$tmp"
+        # 本次**真正施加**的前缀: 末尾登记台账时用它, 不再从 tag 首段反推
+        # (两台服务器都产 SB-* 时反推会双双得到 "SB", 后一次登记覆盖前一次)。
+        IMPORT_PREFIX="$prefix"
 
         # 登记订阅, 供「订阅管理」页列出/更新
         if [[ -n "$prefix" && "$src" =~ ^https?:// ]]; then
@@ -1243,7 +1394,71 @@ add_node() {
                 '{id:$id,name:$nm,prefix:$pre,url:$url,kind:"external",nodes:$n,added_at:$ts}')"
             print_msg "已登记订阅「$prefix」($cnt 个节点), 可在「订阅管理」里更新"
         fi
+    else
+        # 内核直接认得 —— 自家服务端下发的就是这种原生 sing-box JSON。
+        native_json=1
     fi
+
+    # ---- 原生 JSON: 同样加前缀 + 登记台账 ----
+    # 这里以前**完全没有前缀逻辑**: 前缀只写在上面那个"需要转换"的分支里, 而自家
+    # 服务端下发的就是原生 JSON, check 直接通过 → tag 原样落盘。两台服务器都产
+    # SB-* 时后果是双重的:
+    #   1) 节点文件名一模一样 → 后导入的**静默覆盖**前一台 (面板还报 [OK]);
+    #   2) 末尾登记那段的前缀是"从 tag 首段猜出来的" (SB-vless01-TLS → SB),
+    #      两台都猜成 "SB" → 台账只剩一条, 而按来源删除是 node-<prefix>-* glob
+    #      → 删一台连带删掉另一台的节点。这是 P0 级的跨来源破坏。
+    # 修法: 在**切分节点之前**就给整份配置的所有 outbound tag 加上同一个显式
+    # 前缀, 并把引用一起改名; 台账登记用的就是这个前缀变量, 不再猜。
+    if (( native_json )); then
+        # 0 个节点不许按成功返回: 空内容 / 非法 JSON / outbounds 为空 都要明确
+        # 失败并说清原因, 否则用户看到 [OK] 却一个节点都没加上。
+        if [[ ! -s "$tmp" ]]; then
+            rm -f "$tmp"; print_err "导入内容为空, 没有可导入的节点"; return 1
+        fi
+        if ! jq -e . "$tmp" >/dev/null 2>&1; then
+            rm -f "$tmp"; print_err "内容不是合法的 JSON, 无法导入"; return 1
+        fi
+        if [[ "$(jq -r '((.outbounds|type)=="array") and ((.outbounds|length)>0)' "$tmp" 2>/dev/null)" != "true" ]]; then
+            rm -f "$tmp"; print_err "配置里没有 outbounds（0 个节点）, 拒绝按成功导入"; return 1
+        fi
+        local pre is_url=0
+        [[ "$src" =~ ^https?:// ]] && is_url=1
+        pre=$(sb_prefix_for_source "$src" "$is_url") || { rm -f "$tmp"; return 1; }
+        IMPORT_PREFIX="$pre"
+        if [[ -n "$pre" ]]; then
+            local pfile
+            pfile=$(mktemp "$CLIENT_ROOT/share-state/.prefix.XXXXXX.json")
+            local perr
+            if ! perr=$(sb_apply_tag_prefix "$tmp" "$pre" 2>&1 > "$pfile") || [[ ! -s "$pfile" ]]; then
+                rm -f "$pfile" "$tmp"
+                print_err "加前缀失败（配置结构异常）, 已放弃导入"
+                [[ -n "$perr" ]] && printf '%s\n' "$perr" | tail -2 | cut -c1-300 | sed 's/^/    /' >&2
+                return 1
+            fi
+            # 前缀必须保持 tag 唯一: 把两条不同的 tag 映射成同一条时, 内核会直接
+            # 拒绝启动 (duplicate outbound tag)。宁可在这里失败, 也不写出坏配置。
+            local n_tags n_uniq
+            n_tags=$(jq '[.outbounds[]?|select(type=="object")|.tag]|length' "$pfile" 2>/dev/null)
+            n_uniq=$(jq '[.outbounds[]?|select(type=="object")|.tag]|unique|length' "$pfile" 2>/dev/null)
+            if [[ -z "$n_tags" || -z "$n_uniq" || "$n_tags" != "$n_uniq" ]]; then
+                rm -f "$pfile" "$tmp"
+                print_err "加前缀后 tag 不再唯一 ($n_tags 个 tag / $n_uniq 个唯一), 拒绝写出必然失败的配置"
+                return 1
+            fi
+            # 改完前缀整份配置仍必须合法。漏改任何一处 tag 引用都会在这里被内核
+            # 抓出来 ("dependency[...] not found"), 而不是等用户切到那个节点、
+            # 重启时才 FATAL。
+            local cout
+            if ! cout=$("$CLIENT_BIN" check -c "$pfile" 2>&1); then
+                rm -f "$pfile" "$tmp"
+                print_err "加前缀后配置未通过内核 check —— 还有未同步改名的 tag 引用, 已放弃导入"
+                printf '%s\n' "$cout" | tail -3 | cut -c1-300 | sed 's/^/    /' >&2
+                return 1
+            fi
+            mv -f "$pfile" "$tmp"
+        fi
+    fi
+
     local n_count
       # 被别的 outbound 当作 detour 依赖的 tag (如 shadowtls 的 "<tag>-out" 包装层)
       # 不是独立节点, 必须排除, 否则:
@@ -1255,6 +1470,14 @@ add_node() {
                  | select(.type != "selector" and .type != "urltest" and .type != "direct")
                  | select((.tag as $t | $deps | index($t)) == null)'
       n_count=$(jq "[$HELPER_JQ] | length" "$tmp" 2>/dev/null || echo 1)
+    # 一个节点都切不出来就别往下走: import_one_outbound 会把 selector 之类当成
+    # "唯一那个节点"落盘, regen_selector 再生成一个同名 PROXY → duplicate
+    # outbound tag → 整份配置 check 失败。这里明确失败, 不假装导入成功。
+    if (( n_count == 0 )); then
+        rm -f "$tmp"
+        print_err "配置里没有可导入的节点出站（outbounds 只有 selector/urltest/direct 或为空）, 拒绝按成功导入"
+        return 1
+    fi
     if (( n_count <= 1 )); then
         import_one_outbound "$tmp"
     else
@@ -1315,7 +1538,12 @@ add_node() {
         # 扫全量在"老节点已经存在"时会取错: srv1 和 srv2 各出现一次时按字母序
         # 挑到 srv1, 于是新加的 srv2 被登记成前缀 srv1, 配置里 srv2-* 匹配不上,
         # 还是掉进「其它」。
-        _pre=$(printf '%s' "${IMPORTED_TAGS:-}" | tr ' ' '\n' | grep -E '^[^-]+-' \
+        # ★ 优先用本次导入**真正施加**的前缀 (IMPORT_PREFIX)。反推只在转换分支
+        #   这种"前缀没施加过"的历史路径上兜底 —— 反推的判据是同名冲突时的
+        #   多数票, 两台服务器都产 SB-* 时它会双双返回 "SB", 于是台账只剩一条,
+        #   按来源删除 (node-<prefix>-* glob) 就把另一台服务器的节点一起删了。
+        _pre="${IMPORT_PREFIX:-}"
+        [[ -n "$_pre" ]] || _pre=$(printf '%s' "${IMPORTED_TAGS:-}" | tr ' ' '\n' | grep -E '^[^-]+-' \
                | cut -d- -f1 | sort | uniq -c | sort -rn | head -1 | awk '{print $2}')
         if [[ -n "$_pre" ]]; then
             _sid=$(subs_id "$PENDING_SUB_URL")
@@ -1334,12 +1562,23 @@ add_node() {
                 subs_del "$_old"
                 print_msg "前缀「$_pre」已有订阅记录, 已更新其链接 (不重复登记)"
             fi
-            subs_register "$PENDING_SUB_URL" self "$_pre"
+            subs_register "$PENDING_SUB_URL" self "$_pre" "$_pre" "$(sb_prefix_node_count "$_pre")"
         fi
         fi
         unset PENDING_SUB_URL
         # 登记完必须重建: 上面 regen_selector 生成配置时这条订阅还不存在。
         regen_selector
+    fi
+
+    # 非 http 来源 (本地文件 / 节点 URI) 也要进台账。
+    # 原生 JSON 从前连台账都不进 (前缀也没有), 于是这批节点既没有来源归属,
+    # 也无法按来源隔离/删除: kctl.sh client remove --source-id 找不到它们,
+    # 订阅管理里也列不出来。加前缀之后这里必须同时补上登记, 否则"隔离"只有
+    # 一半 —— 名字分开了, 但删不干净。
+    if [[ -n "${IMPORT_PREFIX:-}" && ! "$src" =~ ^https?:// ]]; then
+        if sb_register_file_source "$src" "$IMPORT_PREFIX"; then
+            regen_selector
+        fi
     fi
 }
 
@@ -1807,11 +2046,13 @@ subs_del() {
 # 外部订阅的前缀是用户导入时自己填的, 天然已知; 自家 share 的前缀来自服务端
 # 的"服务器标识", 客户端只能从**配置里已经带前缀的节点名**取 —— 那是 sing-box
 # 聚合时写好的, 比从 URL 猜靠谱得多。
-subs_register() { # <url> <kind> <prefix> [显示名]
-    local url="$1" kind="$2" pre="$3" name="${4:-$3}" cnt sid
+subs_register() { # <url> <kind> <prefix> [显示名] [节点数]
+    local url="$1" kind="$2" pre="$3" name="${4:-$3}" cnt="${5:-}" sid
     [[ "$url" =~ ^https?:// ]] || return 1
     [[ -n "$pre" ]] || return 1
-    cnt=$(node_file_count)
+    # 第 5 个参数不传时保持老口径 (全量节点文件数); 原生 JSON 导入传该前缀下
+    # 的节点数 —— 台账写的是"这条来源有几个节点", 不是"本机一共几个"。
+    [[ -n "$cnt" ]] || cnt=$(node_file_count)
     sid=$(subs_id "$url")
     subs_put "$(jq -n --arg id "$sid" --arg url "$url" --arg pre "$pre" \
         --arg nm "$name" --argjson n "$cnt" --arg ts "$(date -Is)" --arg kind "$kind" \
