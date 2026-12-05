@@ -52,6 +52,16 @@ PY
   exit "$rc"
 }
 
+# "键后必须有值"的参数统一守卫。缺值（含值为空）一律 INVALID_ARGUMENT(2)。
+# 旧写法 `--url) url="${2:-}"; shift 2 ;;` 的坑：当 `--url` 是**最后一个**参数时
+# shift 2 越界（本脚本没有 set -e，越界只返回非 0），$1 仍是 "--url"、$# 仍是 1
+# → while 条件永远成立 → **死循环**。所有取值分支必须先过这道闸门。
+_need_value() {  # $1=选项名 $2=$#（当前剩余参数个数） $3=值
+  if [[ ${2:-0} -lt 2 || -z "${3:-}" ]]; then
+    _json_fail INVALID_ARGUMENT "参数 $1 缺少值（用法: $1 <VALUE>）" "null" 2
+  fi
+}
+
 _json_ok() {  # $1=data(json) $2=message
   python3 - "$1" "${2:-}" "$PROJECT" "$SCHEMA" <<'PY'
 import json, sys
@@ -179,6 +189,12 @@ print(json.dumps({
                            "reason": None if b(imp) else "未安装客户端组件"},
     "client.remove":      {"supported": b(rem), "since": 1 if b(rem) else None,
                            "reason": None if b(rem) else "未安装客户端组件"},
+    "client.check":       {"supported": b(rem), "since": 1 if b(rem) else None,
+                           "reason": None if b(rem) else "未安装客户端组件"},
+    # apply = 既有 check + restart 的编排（V-15：client.sh 没有 apply 子命令，
+    # 这里只在 kctl 侧编排已有入口，因此支持度跟随客户端组件是否安装）。
+    "client.apply":       {"supported": b(rem), "since": 1 if b(rem) else None,
+                           "reason": None if b(rem) else "未安装客户端组件"},
     "server.nodes":       {"supported": b(srv), "since": 1 if b(srv) else None,
                            "reason": None if b(srv) else "未安装服务端组件"},
     "server.node.create": {"supported": False,
@@ -192,6 +208,31 @@ PY
 )" "ok"
 }
 
+# ------------------------------------------------------------------ 服务端节点分片口径
+# 「什么算一个节点」的唯一口径（status 与 server nodes 共用，避免两处算法漂移）：
+#   * 只认 <proto>-*.json，proto ∈ 下面的白名单 —— 与 src/conf/batch.sh:29 的 PROTOS 一致
+#     （batch.sh 的 wipe_all_nodes 用的就是这份白名单）。
+#   * 固定骨架分片不算节点：00-log / 00-direct / 00-http / 00-route / 01-dns /
+#     02-rule-set / 03-route。它们是 log / outbounds / dns / route 段，由基础配置、DNS、
+#     规则、路由模块写入，没有可分享的节点语义。
+#   * portforward-NN.json、outbound-NN.json 里**有** inbounds，但那是端口转发 / 出站，
+#     不是协议节点，同样不算。
+#   * 为什么不用 "排除 00-*" 的黑名单：见 src/conf/batch.sh:92-96 —— 只挡 00-* 会把
+#     01-dns.json 当成协议配置（那次直接删出了 default domain resolver not found）。
+SERVER_NODE_PROTOS=(reality hysteria2 anytls vless shadowsocks tuic vmess trojan naive shadowtls snell)
+
+server_node_files() {  # 打印真正的节点分片（每行一个绝对路径，按文件名排序）
+  local p proto
+  local -a found=()
+  for proto in "${SERVER_NODE_PROTOS[@]}"; do
+    for p in "$ROOT"/config/"$proto"-*.json; do
+      [[ -f "$p" ]] && found+=("$p")
+    done
+  done
+  (( ${#found[@]} )) || return 0
+  printf '%s\n' "${found[@]}" | LC_ALL=C sort
+}
+
 # ------------------------------------------------------------------ status
 cmd_status() {
   local role="${1:-$(detect_role)}" nodes=0 units='{}' installed="false"
@@ -199,7 +240,9 @@ cmd_status() {
     nodes="$(ls "$CLIENT_ROOT_DIR"/nodes/node-*.json 2>/dev/null | wc -l)"
     installed="true"
   elif [[ "$role" == "server" ]]; then
-    nodes="$(ls "$ROOT"/config/*.json 2>/dev/null | wc -l)"
+    # V-19: 旧实现 `ls config/*.json | wc -l` 把固定骨架分片（00-log/00-direct/00-http/
+    # 01-dns/02-rule-set/03-route …）全算成节点。改为只数节点分片（口径见上）。
+    nodes="$(server_node_files | wc -l)"
     [[ -f "$SERVER_SH" ]] && installed="true"
   fi
   units="$(python3 - "$role" <<'PY'
@@ -284,10 +327,10 @@ cmd_client_import() {
   local url="" file="" prefix="" sid="" dry=0
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --url) url="${2:-}"; shift 2 ;;
-      --file) file="${2:-}"; shift 2 ;;
-      --prefix) prefix="${2:-}"; shift 2 ;;
-      --source-id) sid="${2:-}"; shift 2 ;;
+      --url)       _need_value --url "$#" "${2:-}";       url="$2";       shift 2 ;;
+      --file)      _need_value --file "$#" "${2:-}";      file="$2";      shift 2 ;;
+      --prefix)    _need_value --prefix "$#" "${2:-}";    prefix="$2";    shift 2 ;;
+      --source-id) _need_value --source-id "$#" "${2:-}"; sid="$2";       shift 2 ;;
       --dry-run) dry=1; shift ;;
       --json) shift ;;
       *) _json_fail INVALID_ARGUMENT "未知参数: $1" "null" 2 ;;
@@ -352,7 +395,7 @@ cmd_client_remove() {
   local sid=""
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --source-id) sid="${2:-}"; shift 2 ;;
+      --source-id) _need_value --source-id "$#" "${2:-}"; sid="$2"; shift 2 ;;
       --json) shift ;;
       *) _json_fail INVALID_ARGUMENT "未知参数: $1" "null" 2 ;;
     esac
@@ -396,7 +439,7 @@ PY
 }
 
 # ------------------------------------------------------------------ client check/apply
-cmd_client_action() {  # $1=check|apply
+cmd_client_action() {  # $1=check（client.sh 真实存在的 CLI 子命令，见 client.sh:2411-2425）
   [[ -f "$CLIENT_SH" ]] || _json_fail UNSUPPORTED "未安装客户端组件" "null" 3
   local act="$1" out rc
   out="$(CLIENT_ROOT="$CLIENT_ROOT_DIR" bash "$CLIENT_SH" "$act" 2>&1 </dev/null)"; rc=$?
@@ -411,26 +454,70 @@ PY
 )" "ok"
 }
 
+# V-15: client.sh 的 CLI **没有 apply 分支** —— client.sh:2411-2425 的 case 只有
+# install/init/add/list/del/update/check/start/stop/restart/reload/status/service/
+# install-ui/info，`apply` 落到 `*)` 打印用法并 exit 1，所以旧派发
+# `cmd_client_action apply` 恒失败（永远是 INTERNAL，而不是"不支持"）。
+# 修复：不在 kctl 里新写任何配置逻辑，只编排本项目**已有**的两个入口：
+#   check   → client.sh:2417 / client_check_cli()（配置校验，不通过就不动服务）
+#   restart → client.sh:2420 / do_restart()（stop+start；未运行时 do_start 会拉起）
+# 用 restart 而非 reload：do_reload() 在"进程没在跑"时直接 return 1
+# （client.sh:1978「sing-box 未运行, 无需重载」），restart 两种状态都成立。
+cmd_client_apply() {
+  [[ -f "$CLIENT_SH" ]] || _json_fail UNSUPPORTED "未安装客户端组件" "null" 3
+  local out rc chk_tail run_tail
+  out="$(CLIENT_ROOT="$CLIENT_ROOT_DIR" bash "$CLIENT_SH" check 2>&1 </dev/null)"; rc=$?
+  chk_tail="$(printf '%s' "$out" | tail -3 | tr '\n' ' ' | cut -c1-240)"
+  if [[ $rc -ne 0 ]]; then
+    _json_fail INTERNAL "apply 取消: 配置检查未通过 ($chk_tail)" \
+      '{"step":"check","ok":false}' 1
+  fi
+  out="$(CLIENT_ROOT="$CLIENT_ROOT_DIR" bash "$CLIENT_SH" restart 2>&1 </dev/null)"; rc=$?
+  run_tail="$(printf '%s' "$out" | tail -3 | tr '\n' ' ' | cut -c1-240)"
+  if [[ $rc -ne 0 ]]; then
+    _json_fail INTERNAL "apply 失败: 重启未成功 ($run_tail)" \
+      '{"step":"restart","ok":false}' 1
+  fi
+  emit "$(python3 - "$chk_tail" "$run_tail" <<'PY'
+import json, sys
+print(json.dumps({"action": "apply", "ok": True, "steps": ["check", "restart"],
+                  "check_log": sys.argv[1], "restart_log": sys.argv[2]}, ensure_ascii=False))
+PY
+)" "applied"
+}
+
 # ------------------------------------------------------------------ server nodes
 cmd_server_nodes() {
   [[ -d "$ROOT/config" ]] || _json_fail UNSUPPORTED "未安装服务端组件" "null" 3
-  python3 - "$ROOT/config" <<'PY' > /tmp/.kctl-sn.$$
-import json, os, sys, glob
-cdir = sys.argv[1]
+  # V-19: 旧实现自己 glob config/*.json、只跳过 "00-" 前缀 —— 01-dns/02-rule-set/03-route
+  # 这类固定分片照样进解析，portforward-NN/outbound-NN 的 direct/mixed inbound 更会被
+  # 当成节点列出来。现在统一由 server_node_files 给出节点分片清单（口径见其上方注释）。
+  local listf="/tmp/.kctl-snf.$$"
+  server_node_files > "$listf"
+  python3 - "$ROOT/config" "$listf" <<'PY' > /tmp/.kctl-sn.$$
+import json, os, sys
+cdir, listf = sys.argv[1:3]
 nodes = []
-for p in sorted(glob.glob(os.path.join(cdir, "*.json"))):
-    name = os.path.basename(p)
-    if name.startswith("00-") or name.endswith(".precertpath"):
+unreadable = 0
+for line in open(listf, encoding="utf-8"):
+    p = line.strip()
+    if not p:
         continue
+    name = os.path.basename(p)
     try:
         doc = json.load(open(p, encoding="utf-8"))
     except Exception:
+        unreadable += 1      # 分片在、但读不出来: 不静默当成 0 节点, 显式报出来
         continue
     for ib in (doc.get("inbounds") or []):
         nodes.append({"id": ib.get("tag") or name, "protocol": ib.get("type", ""),
                       "port": ib.get("listen_port"), "file": name})
-print(json.dumps({"node_count": len(nodes), "nodes": nodes}, ensure_ascii=False))
+out = {"node_count": len(nodes), "nodes": nodes}
+if unreadable:
+    out["unreadable_shards"] = unreadable
+print(json.dumps(out, ensure_ascii=False))
 PY
+  rm -f "$listf"
   local out; out="$(cat /tmp/.kctl-sn.$$)"; rm -f /tmp/.kctl-sn.$$
   emit "$out" "ok"
 }
@@ -477,7 +564,10 @@ case "$CMD" in
   capabilities) cmd_capabilities ;;
   status)
     role=""
-    if [[ ${1:-} == "--role" ]]; then role="${2:-}"; shift 2 || true; fi
+    if [[ ${1:-} == "--role" ]]; then
+      _need_value --role "$#" "${2:-}"
+      role="$2"; shift 2
+    fi
     cmd_status "${role:-}" ;;
   client)
     sub="${1:-}"; shift || true
@@ -486,7 +576,7 @@ case "$CMD" in
       import)  cmd_client_import "$@" ;;
       remove)  cmd_client_remove "$@" ;;
       check)   cmd_client_action check ;;
-      apply)   cmd_client_action apply ;;
+      apply)   cmd_client_apply ;;
       "")      _json_fail INVALID_ARGUMENT "缺少 client 子命令" "null" 2 ;;
       *)       _json_fail UNSUPPORTED "client $sub 未实现" "null" 3 ;;
     esac ;;
