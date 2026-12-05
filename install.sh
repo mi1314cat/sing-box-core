@@ -162,12 +162,56 @@ status_block() {
     [[ -d /run/systemd/system ]] && printf "服务(systemd): %s%s%s\n" "$([[ $(systemctl is-enabled sing-box 2>/dev/null) == enabled ]] && echo $GREEN已启用 || echo $YELLOW未启用)" "$PLAIN" ""
 }
 
+# 提示走 stderr 的版本: 供 stdout 被 $(...) 捕获的函数 (backup_scripts 返回
+# 备份目录路径) 内部使用 —— 往 stdout 打提示会被当成路径的一部分吞掉。
+ewarn(){ printf "${YELLOW}[WARN] %s${PLAIN}\n" "$*" >&2; }
+
+# ---------- 落地: 源码缓存 -> 运行目录 ----------
+# 返回 0 = 每个文件都真正落到了位; 非 0 = 有文件没落地, 调用方**必须**回滚。
+#
+# V-78: 以前每个 cp 都带 2>/dev/null 且完全不看退出码, 而 VERSION 又是最后写的。
+#   conf 复制失败但 VERSION 写成功 -> 机器记住新哈希、脚本还是旧的 -> 下次进门
+#   判"已是最新" -> 永久不重试, 而且看起来一切正常。所以现在:
+#     1. 逐个检查 cp 退出码, 任何一个失败立刻中止 (返回非 0, 由调用方回滚);
+#     2. VERSION 最后写, 且只有前面全部成功之后才写 —— 它是"这批文件已完整
+#        落地"的承诺, 不是"更新开始了"的通知;
+#     3. VERSION 写临时文件再 rename (原子), 且写后回读校验, 不会出现
+#        "截断的哈希" 或 "新哈希 + 旧文件"。
 rsync_files() {
-    cp -rf "$SRC_DIR/src/conf/." "$SRV_ROOT/conf/" 2>/dev/null
-    cp -f "$SRC_DIR/src/sing-box.sh" "$SRV_ROOT/" 2>/dev/null
-    cp -f "$SRC_DIR/VERSION" "$SRV_ROOT/VERSION" 2>/dev/null
-    chmod +x "$SRV_ROOT/sing-box.sh" "$SRV_ROOT/conf/"*.sh 2>/dev/null
+    [[ -d "$SRC_DIR/src/conf" ]] \
+        || { warn "更新源缺少 src/conf, 已中止本次更新"; return 1; }
+    cp -rf "$SRC_DIR/src/conf/." "$SRV_ROOT/conf/" \
+        || { warn "服务端 conf/ 落地失败 (磁盘满? 权限?), 已中止本次更新"; return 1; }
+
+    [[ -f "$SRC_DIR/src/sing-box.sh" ]] \
+        || { warn "更新源缺少 src/sing-box.sh, 已中止本次更新"; return 1; }
+    cp -f "$SRC_DIR/src/sing-box.sh" "$SRV_ROOT/sing-box.sh" \
+        || { warn "面板脚本 sing-box.sh 落地失败, 已中止本次更新"; return 1; }
+    chmod +x "$SRV_ROOT/sing-box.sh" "$SRV_ROOT/conf/"*.sh 2>/dev/null || true
+    [[ -x "$SRV_ROOT/sing-box.sh" ]] \
+        || warn "sing-box.sh 缺少可执行位 (内容已更新, 不影响 bash 调用)"
+
+    # ★ VERSION 最后写
+    [[ -f "$SRC_DIR/VERSION" ]] \
+        || { warn "更新源缺少 VERSION, 已中止本次更新"; return 1; }
+    rm -f "$SRV_ROOT"/.VERSION.new.* 2>/dev/null   # 清掉上次被 kill 留下的临时文件
+    local vt="$SRV_ROOT/.VERSION.new.$$"
+    cp -f "$SRC_DIR/VERSION" "$vt" 2>/dev/null \
+        || { rm -f "$vt" 2>/dev/null; warn "VERSION 写入失败 ($SRV_ROOT 不可写?), 已中止本次更新"; return 1; }
+    mv -f "$vt" "$SRV_ROOT/VERSION" 2>/dev/null \
+        || { rm -f "$vt" 2>/dev/null; warn "VERSION 替换失败, 已中止本次更新"; return 1; }
+
+    # 回读校验: 版本号必须等于本次下发的源码版本, 否则不承认这次更新
+    local vs vd
+    vs=$(tr -d '[:space:]' < "$SRC_DIR/VERSION" 2>/dev/null)
+    vd=$(tr -d '[:space:]' < "$SRV_ROOT/VERSION" 2>/dev/null)
+    if [[ -z "$vd" || "$vs" != "$vd" ]]; then
+        warn "VERSION 落地后校验不一致 (源 '${vs}' / 本地 '${vd}'), 已中止本次更新"
+        return 1
+    fi
+
     ok "服务端脚本已热更新"
+    return 0
 }
 
 # ==================== 进入面板前的自动更新 ====================
@@ -215,35 +259,79 @@ fetch_soft() {
 
 # 备份当前脚本, 供更新失败时回滚。静默更新必须留退路 —— 自动改自己的代码,
 # 万一新版有问题, 没有备份就只能靠用户手工抢救了。
+#
+# V-77: VERSION 必须一起备份。rsync_files 会把新 VERSION 写进 $SRV_ROOT, 若
+#   回滚时只还原脚本不还原版本号, 就得到"脚本是旧的 + 版本号是新的" -> 下次
+#   进门判"已是最新" -> 这次没装成功的更新**永不重试**。回滚必须整份回滚。
+# 输出: stdout 只打印备份目录 (供 bak=$(backup_scripts) 捕获), 提示一律走 stderr。
 backup_scripts() {
-    local b="$SRV_ROOT/backup/scripts-$(date +%Y%m%d-%H%M%S)"
+    local b="$SRV_ROOT/backup/scripts-$(date +%Y%m%d-%H%M%S)" rc=0 f
     mkdir -p "$b" 2>/dev/null || { printf ''; return 1; }
-    cp -rf "$SRV_ROOT/conf" "$b/" 2>/dev/null
-    cp -f  "$SRV_ROOT/sing-box.sh" "$b/" 2>/dev/null
+    cp -rf "$SRV_ROOT/conf" "$b/"       2>/dev/null || { ewarn "备份 conf/ 失败";        rc=1; }
+    cp -f  "$SRV_ROOT/sing-box.sh" "$b/" 2>/dev/null || { ewarn "备份 sing-box.sh 失败"; rc=1; }
+    # 版本号 (没有 VERSION 的老机器就不备份, 回滚时会删掉新写入的)
+    if [[ -f "$SRV_ROOT/VERSION" ]]; then
+        cp -f "$SRV_ROOT/VERSION" "$b/VERSION" 2>/dev/null || { ewarn "备份 VERSION 失败"; rc=1; }
+    fi
+    if (( rc != 0 )); then
+        # 备份不全 = 回滚不全 = 可能留下"半新"状态。宁可这次不更新。
+        ewarn "备份不完整 ($b), 本次不做热更新"
+        printf ''
+        return 1
+    fi
     printf '%s' "$b"
+    return 0
 }
 
 restore_scripts() {
-    local b="$1"
-    [[ -d "$b" ]] || return 1
-    cp -rf "$b/conf/." "$SRV_ROOT/conf/" 2>/dev/null
-    cp -f  "$b/sing-box.sh" "$SRV_ROOT/" 2>/dev/null
-    chmod +x "$SRV_ROOT/sing-box.sh" "$SRV_ROOT/conf/"*.sh 2>/dev/null
-    return 0
+    local b="$1" rc=0 f
+    [[ -n "$b" && -d "$b" ]] || return 1
+    [[ -n "${SRV_ROOT:-}" && -d "$SRV_ROOT/conf" ]] || return 1
+    # 顺序有讲究, 先清理再还原:
+    #   1) 回滚必须整份 —— 这次更新**新增**的 conf 文件要删掉。cp -rf 只覆盖
+    #      不删除, 残留一个新版才有的坏文件, 下一次更新还是同一个语法检查失败,
+    #      而版本号已经回滚 -> 永远重试、永远失败。只删"备份里没有的", 更新前
+    #      就在 conf/ 里的 (含用户手改过的) 一个都不碰。
+    #   2) 先删后拷, 才腾得出空间: 落地失败很可能就是磁盘满, 那时直接往回拷
+    #      老文件同样会 ENOSPC, 回滚就卡在半路了。
+    local name
+    for f in "$SRV_ROOT"/conf/* "$SRV_ROOT"/conf/.[!.]*; do
+        [[ -e "$f" || -L "$f" ]] || continue
+        name="$(basename "$f")"
+        [[ -e "$b/conf/$name" || -L "$b/conf/$name" ]] && continue
+        rm -rf "$f" 2>/dev/null || { ewarn "清理本次新增的 $name 失败"; rc=1; }
+    done
+    cp -rf "$b/conf/." "$SRV_ROOT/conf/" 2>/dev/null || { ewarn "还原 conf/ 失败";        rc=1; }
+    cp -f  "$b/sing-box.sh" "$SRV_ROOT/" 2>/dev/null || { ewarn "还原 sing-box.sh 失败"; rc=1; }
+    chmod +x "$SRV_ROOT/sing-box.sh" "$SRV_ROOT/conf/"*.sh 2>/dev/null || true
+    # V-77: 版本号跟着脚本一起回滚, 否则"旧脚本 + 新版本号"会让这台机器
+    # 永远判定"已是最新", 这次失败的更新再也不会重试。
+    if [[ -f "$b/VERSION" ]]; then
+        cp -f "$b/VERSION" "$SRV_ROOT/VERSION" 2>/dev/null \
+            || { ewarn "还原 VERSION 失败 (这台机器会一直判'已是最新', 请手工写回)"; rc=1; }
+    else
+        # 更新前本来就没有 VERSION (1d5c2d4 之前装的老用户), 那就把它删掉,
+        # 让下次进门继续走完整更新路径 —— 绝不能留下一个"新的"版本号。
+        rm -f "$SRV_ROOT/VERSION" 2>/dev/null || { ewarn "删除新写入的 VERSION 失败"; rc=1; }
+    fi
+    (( rc == 0 )) || ewarn "回滚不完整, 请按 $b 手工恢复"
+    return $rc
 }
 
 # 更新后的脚本必须全部能通过语法检查, 否则立刻回滚。
 # 语法错误的面板会直接起不来, 而用户此刻正要进面板 —— 那就等于把门锁死了。
+# 检查范围必须覆盖 rsync_files 实际会改的**每一个**文件, 否则会漏放一个坏文件。
 scripts_sane() {
-    local f
+    local f p
     for f in "$SRV_ROOT"/sing-box.sh "$SRV_ROOT"/conf/*.sh; do
         [[ -f "$f" ]] || continue
         bash -n "$f" 2>/dev/null || return 1
     done
-    if [[ -f "$SRV_ROOT/conf/share_client.py" ]]; then
+    for p in "$SRV_ROOT/conf/share_client.py"; do
+        [[ -f "$p" ]] || continue
         python3 -c "import ast,sys; ast.parse(open(sys.argv[1]).read())" \
-            "$SRV_ROOT/conf/share_client.py" 2>/dev/null || return 1
-    fi
+            "$p" 2>/dev/null || return 1
+    done
     return 0
 }
 
@@ -259,13 +347,31 @@ auto_update() {
 
     local ver; ver=$(git -C "$SRC_DIR" rev-parse --short HEAD 2>/dev/null)
     local bak; bak=$(backup_scripts)
-    [[ -n "$bak" ]] || warn "备份目录创建失败, 继续更新 (出问题请手动回滚)"
+    if [[ -z "$bak" ]]; then
+        # 没有备份就没有退路, 那就不自动改自己的代码 (只跳过更新, 不挡面板)
+        warn "无法创建完整回滚备份, 本次跳过更新 (不影响使用; 可稍后手动重装)"
+        return 1
+    fi
 
-    rsync_files >/dev/null 2>&1
+    # 注意: 不重定向到 /dev/null —— rsync_files 的失败原因 (哪个文件没落地)
+    # 必须让用户看见, 否则又是一次"看起来成功、实际半坏" (V-78)。
+    if ! rsync_files; then
+        warn "新版脚本落地失败, 已自动回滚"
+        if restore_scripts "$bak"; then
+            ok "已回滚到更新前的版本 (版本号一并还原, 下次进门会重试)"
+        else
+            err "回滚未能完整执行, 请手工用备份覆盖: $bak"
+        fi
+        return 1
+    fi
 
     if ! scripts_sane; then
         warn "新版脚本没通过语法检查, 已自动回滚"
-        restore_scripts "$bak" && ok "已回滚到更新前的版本"
+        if restore_scripts "$bak"; then
+            ok "已回滚到更新前的版本 (版本号一并还原, 下次进门会重试)"
+        else
+            err "回滚未能完整执行, 请手工用备份覆盖: $bak"
+        fi
         return 1
     fi
 
