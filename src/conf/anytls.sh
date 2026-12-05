@@ -282,17 +282,23 @@ EOF
 
     # anytls:// 分享链接 (自签走 pinSHA256, 与 trojan 同一套语义)
     # 内核 ECH 的 ech= 参数附在链接尾部 (只有认这个形式的客户端能用, 即 sing-box)
+    # ★ uTLS 指纹必须在拼链接**之前**问: 下面 reality 分支要把它写进 fp=$utls_fp
+    #   （vless.sh:227 是同一套顺序, 那里注释写着"两条分支都要用到 fp"）。
+    #   原来这一行在链接之后, 于是 reality 链接**没有 fp** —— 导入方只能自己回落到
+    #   chrome, 与同一节点 JSON 产物里的指纹不一致; 而 reality 客户端**必须**带
+    #   uTLS（内核 FATAL "uTLS is required by reality client", 见 V-11/V-74）。
+    #   这一段没有任何 read, 把提问提前不改变交互顺序。
+    local utls_fp; utls_fp=$(ask_utls_fingerprint)
     local ech_link; ech_link=$(sb_ech_link_params)
     local link
     if [[ "${TLS_TYPE:-tls}" == "reality" ]]; then
-        link="anytls://$password@$server_ip:$listen_port?sni=$CERT_DOMAIN&insecure=0&pbk=$T_RE_PUB&sid=$T_RE_SID"$ech_link"#$(sb_tag_display "$tag")"
+        link="anytls://$password@$server_ip:$listen_port?sni=$CERT_DOMAIN&insecure=0&fp=$utls_fp&pbk=$T_RE_PUB&sid=$T_RE_SID"$ech_link"#$(sb_tag_display "$tag")"
     elif [[ "$CERT_TRUSTED" == "true" ]]; then
         link="anytls://$password@$server_ip:$listen_port?sni=$CERT_DOMAIN&insecure=0"$ech_link"#$(sb_tag_display "$tag")"
     else
         link="anytls://$password@$server_ip:$listen_port?sni=$CERT_DOMAIN&insecure=1${pin:+&pinSHA256=$pin}"$ech_link"#$(sb_tag_display "$tag")"
     fi
 
-    local utls_fp; utls_fp=$(ask_utls_fingerprint)
     # AnyTLS 出站专属的空闲会话治理。服务端开 multiplex 之外还会定期清理
     # 长时间空闲的会话, 参数不对会让长连接被提前掐断, 或让空闲会话堆积。
     local isc ist mis

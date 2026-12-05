@@ -29,10 +29,16 @@
     "key: value" 的极简 YAML 解析器 —— 用户贴的片段本来就是平铺的,
     足够用。
   - 不联网, 不写文件。识别不了的直接跳过并计数, 绝不猜。
-  - **不静默降级**（2026-10 修）: 传输写不出来（xhttp / mkcp / httpupgrade / 未知名）
+  - **不静默降级**（2026-10 修 / 2026-12 补）: 传输写不出来（xhttp / mkcp / 未知名）
     就明确拒绝并说明, 绝不"不认识就当成 tcp"; 只要写出 tls 段就一定带
     enabled: true; ECH 写不成内核要的 PEM 就**声明不可用**, 绝不塞个内核会 FATAL
     的值。能力判定仍然只由 compat 出（见 _keep 的两道闸门）。
+  - **能写的一律真写**（2026-12, V-12/V-74）: httpupgrade 现在按内核 schema 生成
+    transport; REALITY 一律补 tls.utls（缺 fp 用 chrome）—— 只补 reality 不补 utls
+    会被内核 `FATAL uTLS is required by reality client` 整份拒收。
+  - **认得出但不导出的协议显式跳过并说明原因**（2026-12, V-13）: naive+https /
+    shadowtls 以前落在 URI_RE 之外, 整份被判"格式未知 共=0", 用户完全看不出为什么
+    （见 _SKIP_SCHEMES）。现在会计入"跳过"并给出具体原因, 退出码语义不变。
 """
 import base64
 import json
@@ -116,6 +122,9 @@ CLASH_TYPE = {
 
 # mihomo 字段名和 sing-box 不一致的, 在这里翻。
 # 左边是 mihomo/clash 的键, 右边是 (目标键, 取值函数)
+# ★ 本表**当前没有被引用**（真转换在 clash_to_outbound 里逐字段做）, 留着是历史
+#   记录。注意 "fingerprint" **不是** uTLS 指纹而是证书 DER 的 sha256 hex, 别照
+#   这张表把它映射成 utls —— 会得到 `FATAL unknown uTLS fingerprint`（V-14）。
 CLASH_RENAME = {
     "servername": "server_name",
     "sni": "server_name",
@@ -123,7 +132,6 @@ CLASH_RENAME = {
     "allowInsecure": "insecure",
     "alpn": "alpn",
     "client-fingerprint": "utls",
-    "fingerprint": "utls",
     "reality-opts": "reality",
     "public-key": "public_key",
     "short-id": "short_id",
@@ -185,13 +193,21 @@ def _parse_server_ports(raw):
 # --------------------------------------------------------------------------
 # 显式 tcp/raw/空: 不写 transport 段就是内核默认 tcp, 语义完全一致。
 _TCP_NET = ("", "tcp", "raw", "none")
-# to_sb 只会**忠实写出**这几个传输（ws / grpc / h2-http, 字段映射在本文件里写全、
-# 且实测内核接受这种写法）。别的传输一律进闸门: 要么 compat 判内核不可用（xhttp /
-# mkcp）, 要么明确拒绝 —— 绝不再"不认识就当成 tcp"（内核不报错, 节点却永远连不上;
-# 本仓库的老毛病, 见 _keep 的两道闸门）。
+# to_sb 只会**忠实写出**这几个传输（ws / httpupgrade / grpc / h2-http, 字段映射在
+# 本文件里写全、且实测内核接受这种写法）。别的传输一律进闸门: 要么 compat 判内核
+# 不可用（xhttp / mkcp）, 要么明确拒绝 —— 绝不再"不认识就当成 tcp"（内核不报错,
+# 节点却永远连不上; 本仓库的老毛病, 见 _keep 的两道闸门）。
+# httpupgrade 是 2026-12 补的（V-12）: 服务端 lib.sh 早就在发 `type=httpupgrade`
+# 链接, 而这里一直把它归进"写不出"闸门 —— 自家节点经链接导入 = 0 节点。
+# 内核 schema（实测 1.14.1, host / headers.Host / 两者都写 三种形态 check 全过）:
+#   {"type":"httpupgrade","path":"/x","host":"example.com"}
+# 写 host 字符串与 lib.sh 的 sb_transport_json_client 产物同形, to_mihomo.py 也是
+# 按 tr["host"] 反解成 ws + v2ray-http-upgrade, 两端能对上。
 # 内部标记: 只在本文件里流转, 进配置前一定被 _keep 取走（main() 另有一道兜底剥离）。
 _TR_KEY = "_sb_unwritable_transport"     # 链接里的传输 to_sb 写不出 -> 传输名
 _ECH_KEY = "_sb_ech_not_carried"         # 链接里有 ECH, 但写不成 sing-box 的 PEM 形态
+_LOSS_KEY = "_sb_conversion_losses"      # 能力没搬过去但节点保留 -> 声明清单
+_REFUSE_KEY = "_sb_refuse_reason"        # 这条出站**不能**进配置 -> 原因（勉强写=整份 FATAL）
 
 _ECH_PEM_BEGIN = "-----BEGIN ECH CONFIGS-----"
 
@@ -249,15 +265,270 @@ def _unwritable_reason(name, r=None):
 
 
 # --------------------------------------------------------------------------
+# uTLS 指纹 / REALITY / 证书钉扎 —— 三件事都"写错就整份配置作废", 所以集中在这里
+# --------------------------------------------------------------------------
+# 内核 uTLS 认的名字（lib.sh:3058 的 SB_UTLS_FINGERPRINTS 是同一张表）。
+# 实测 1.14.1: 名字不认识 -> `FATAL initialize outbound[0]: unknown uTLS
+# fingerprint: xxx`, **整份客户端配置作废**（不是单节点失效）。
+_UTLS_FPS = ("chrome", "firefox", "edge", "safari", "360", "qq",
+             "ios", "android", "random", "randomized")
+# 这两个是"每次连接随机挑一个"，语义上等于不固定伪装 —— 非 REALITY 分支保持
+# 老行为（不写 utls），REALITY 分支必须给一个（内核要求）。
+_RANDOM_FPS = ("random", "randomized")
+_DEFAULT_UTLS_FP = "chrome"       # 与 lib.sh:3059 SB_DEFAULT_UTLS_FP 一致
+
+# 链接里证书钉扎的别名。大小写、连字符/下划线、短名长名都收:
+#   pinSHA256（本仓库 vless/trojan/hy2/anytls/naive 的写法） / pinsha256
+#   certificate_public_key_sha256（内核字段名，第三方客户端也用它）
+_PIN_ALIASES = ("pinSHA256", "pinsha256", "pin-sha256", "pin_sha256",
+                "certificate_public_key_sha256", "certificate-public-key-sha256",
+                "certificatePublicKeySha256")
+
+
+def _norm_utls_fp(fp):
+    """链接/配置里的指纹名 -> 内核 uTLS 认的名字；认不出返回 ""。
+
+    为什么必须白名单: mihomo 的 `fingerprint` 字段是**证书 DER 的 sha256**（64 位
+    hex），大量订阅把它和 uTLS 的 `client-fingerprint` 混着写。原样搬进
+    tls.utls.fingerprint 得到 `FATAL unknown uTLS fingerprint: <hex>`, 整份配置
+    作废、全部节点一起消失（实测 1.14.1）。宁可用默认 chrome。
+    """
+    f = str(fp or "").strip().lower()
+    return f if f in _UTLS_FPS else ""
+
+
+def _raw_query_param_ci(q, *keys):
+    """按**原始** query 串、**大小写不敏感**取参数（pin 专用）。
+
+    不能用 parse_qs: 它按 form-encoding 把 '+' 解成空格, 而 SPKI pin 是标准
+    base64, 取值里恰恰会出现 '+'（cert_spki_pin_base64 的输出不保证没有）。
+    真机上这就等于"pin 随证书不同而随机损坏"。与 _raw_query_param 同一套写法,
+    只是多了大小写不敏感（pinSHA256 / pinsha256 / certificate_public_key_sha256）。
+    """
+    lows = set(str(k).lower() for k in keys)
+    for chunk in (q or "").split("&"):
+        if not chunk:
+            continue
+        k, _, v = chunk.partition("=")
+        if up.unquote(k).lower() in lows:
+            return up.unquote(v)
+    return ""
+
+
+def _dict_ci(d, *names):
+    """在 JSON 对象里按名字取键（大小写不敏感；vmess JSON 的键名不统一）。"""
+    low = {str(k).lower(): v for k, v in (d or {}).items()}
+    for n in names:
+        v = low.get(str(n).lower())
+        if v not in (None, ""):
+            return str(v)
+    return ""
+
+
+def _valid_pin(pin):
+    """校验并归一化证书钉扎值；不可用返回 ""。
+
+    sing-box 的 tls.certificate_public_key_sha256 是 **base64 的 SPKI SHA256**
+    （cert_spki_pin_base64 就是 `openssl x509 -pubkey | pkey -pubin -outform der |
+    sha256 | base64`）。实测 1.14.1:
+        * 非法 base64 -> `FATAL decode config ...: illegal base64 data at input
+          byte 3 | cannot unmarshal string into Go value of type [][]uint8`
+          —— **整份客户端配置作废**, 一条坏链接拖掉全部节点;
+        * 合法 base64 但长度不对（如 6 字节）check 能过, 运行时永远匹配不上,
+          就是"看着成功、其实连不上"。
+    所以这里只放行"能 base64 解出 32 字节"的值, 其余一律不写并显式声明。
+    """
+    s = str(pin or "").strip()
+    if not s:
+        return ""
+    # base64url 形态也收（-/_ -> +/），标准形态里没有 - 和 _, 不会误伤
+    s = s.replace("-", "+").replace("_", "/")
+    try:
+        raw = base64.b64decode(s + "=" * (-len(s) % 4), validate=True)
+    except Exception:
+        return ""
+    return s if len(raw) == 32 else ""
+
+
+def _pin_loss_note(raw):
+    """pin 写得进去但形态不对时的**显式声明**（节点保留, 能力说清楚）。"""
+    return {"feature": "standard:certificate_public_key_sha256", "source": "to_sb",
+            "what": ("链接里的证书钉扎（%s）不是 sing-box 要的形态 —— 内核要 base64 的 "
+                     "SPKI SHA256（32 字节）, 给的是 %s; 写进去实测会 FATAL 整份配置"
+                     "（illegal base64 data）或永远匹配不上, 所以**没有写** "
+                     "tls.certificate_public_key_sha256。这条节点退回常规证书校验: "
+                     "服务端若是自签证书, 表现就是连不上。"
+                     % (str(raw)[:64], str(raw)[:32]))}
+
+
+def _utls_loss_note(raw, reality):
+    """指纹名不认识 -> 显式声明（REALITY 必须给一个, 回落 chrome）。"""
+    return {"feature": "standard:utls", "source": "to_sb",
+            "what": ("链接里的 uTLS 指纹 fp=%s 不是内核认的名字（认的只有 %s）, 没有写进 "
+                     "tls.utls; %s" % (str(raw)[:32], "/".join(_UTLS_FPS),
+                                       ("REALITY 客户端必须带 uTLS, 已回落 %s"
+                                        % _DEFAULT_UTLS_FP) if reality
+                                       else "该节点没有 ClientHello 伪装"))}
+
+
+def _ensure_reality_utls(tls, fp):
+    """REALITY 客户端**必须**带 uTLS，否则内核直接 FATAL（V-74 的前提）。
+
+    实测 1.14.1, 只补 tls.reality 不补 tls.utls:
+        FATAL initialize outbound[0]: uTLS is required by reality client
+    —— 整份客户端配置作废, 不只是这个节点连不上。链接缺 fp 时默认 chrome。
+    """
+    if not (tls.get("reality") or {}).get("enabled"):
+        return
+    tls["utls"] = {"enabled": True,
+                   "fingerprint": _norm_utls_fp(fp) or _DEFAULT_UTLS_FP}
+
+
+def _reality_refusal(pbk):
+    """REALITY 缺公钥 = 写出来就整份 FATAL，必须拒绝这条（而不是写成纯 TLS）。
+
+    实测 1.14.1: `tls.reality` 里 public_key 为空/不是 32 字节 X25519 →
+        FATAL initialize outbound[0]: invalid public_key
+    这条链接本身是坏的（pbk 丢了）, 降级成纯 TLS 又正是 V-11 那个"导入成功、
+    永远连不上"的老坑, 所以只能明确拒绝并说清原因。
+    """
+    raw = str(pbk or "").strip()
+    if raw:
+        try:
+            dec = base64.urlsafe_b64decode(raw.replace("-", "+").replace("_", "/")
+                                           + "=" * (-len(raw) % 4))
+        except Exception:
+            dec = b""
+        if len(dec) == 32:
+            return ""
+        return ("这条 REALITY 的 pbk 不是 32 字节 X25519 公钥（base64url, 实测内核 "
+                "`invalid public_key` = 整份客户端配置 FATAL）, 这条无法导入: "
+                "请让服务端重新生成分享链接")
+    return ("这条 REALITY 缺 pbk（公钥）—— 没有公钥的 reality 出站实测内核 "
+            "`FATAL invalid public_key`, 整份客户端配置作废; 也不能降级成纯 TLS"
+            "（那正是「导入成功、永远连不上」的老坑）, 所以这条明确拒绝")
+
+
+def _apply_insecure(tls, q):
+    """insecure 的**既有**语义: 只在链接显式要的时候写 true（'0' 不算）。
+
+    收这几种写法（大小写不敏感）: insecure / allowInsecure / allow_insecure /
+    skip-cert-verify。其中 `allow_insecure` 是 tuic.sh:120 自己发的（自签时
+    `&allow_insecure=1`）—— 旧实现只认 `insecure`, 于是自家 tuic 自签节点导入后
+    严格校验证书, 永远连不上（与 V-14 同一类"链接里有、转换器丢了"）。
+    """
+    if str(_raw_query_param_ci(q, "insecure", "allowInsecure", "allow_insecure",
+                              "skip-cert-verify")
+           or "").strip().lower() in ("1", "true"):
+        tls["insecure"] = True
+
+
+def _apply_tls_pin(tls, q, losses):
+    """证书钉扎 —— 两条 TLS 分支的**唯一实现**。
+
+    语义（2026-12, V-14）:
+      * pin 优先: 链接给了可用的 pinSHA256 就写 tls.certificate_public_key_sha256,
+        并**不再写 insecure** —— 两个一起写等于把公钥钉扎的强度拉回"什么都不校验",
+        纯属自废武功。
+      * 没有 pin（或 pin 形态不可用）时, insecure 原样照旧, 语义不变。
+    """
+    raw = _raw_query_param_ci(q, *_PIN_ALIASES)
+    pin = _valid_pin(raw) if raw else ""
+    if pin:
+        tls.pop("insecure", None)        # pin 优先, 不与 insecure 叠加
+        tls["certificate_public_key_sha256"] = pin
+    elif raw:
+        # 形态不对: 不写（写了要么 FATAL 要么永远匹配不上）, 但必须说出来
+        (losses if losses is not None else []).append(_pin_loss_note(raw))
+
+
+# --------------------------------------------------------------------------
+# 认得出、但**故意不导出**的 scheme —— 显式跳过 + 具体原因（V-13）
+# --------------------------------------------------------------------------
+# 这两个原来落在 URI_RE 之外: 整份文件被判"格式未知 共=0", 连"跳过 1 条"都没有,
+# 用户看不出是"不支持"还是"文件坏了"。现在: 计入 total/skip, 原因进
+# --compat-report 与 stderr; 退出码语义不变（没有其它成功节点就是 1）。
+_SKIP_SCHEMES = {
+    "naive": ("显式跳过: naive:// —— naive 出站要 cronet 库, 官方 1.14.1 实测 "
+              "`cronet: library not found` 且整份配置作废; 不生成跑不起来的节点, "
+              "请用支持 NaiveProxy 的客户端导入 out/sb_client-<tag>.json"),
+    "naive+https": ("显式跳过: naive+https（NaiveProxy）—— 内核 naive 出站依赖 cronet "
+                    "库, 官方 1.14.1 实测 FATAL `cronet: library not found`（整份配置"
+                    "作废, 不只是这个节点）; 本转换器不生成跑不起来的节点, 该节点请用"
+                    "支持 NaiveProxy 的客户端导入 out/sb_client-<tag>.json"),
+    "naive+quic": ("显式跳过: naive+quic（NaiveProxy over QUIC）—— 与 naive+https 同因: "
+                   "内核 naive 出站依赖 cronet 库, 官方 1.14.1 实测 FATAL "
+                   "`cronet: library not found`; 显式跳过并说明, 不假装成功"),
+    "shadowtls": ("显式跳过: shadowtls:// —— ShadowTLS v3 是「外壳 + 内层 Shadowsocks」"
+                  "两个出站（双 inbound + detour）, 链接里只有外壳 password/sni, "
+                  "没有内层 SS 的 method/password, 构造不出可用的 detour 对; 请导入 "
+                  "JSON 产物 out/sb_client-<tag>.json（内含成对的两条出站）"),
+}
+
+
+def _skip_scheme_reason(line):
+    """这一行的 scheme 是不是"认得出但不导出"; 是则返回具体原因。"""
+    s = str(line or "").strip()
+    if "://" not in s:
+        return ""
+    return _SKIP_SCHEMES.get(s.split("://", 1)[0].lower(), "")
+
+
+def _accept_unique(o, used_tags, seen_sig, rep):
+    """同一次导入内去重 + 保证 tag 唯一。返回 False = 这条不要（重复）。
+
+    ★ 内核后果是硬的: `FATAL decode config at ...: duplicate outbound/endpoint
+      tag: X` —— 整份客户端配置作废（实测 1.14.1）。而 client.sh 是**按 tag 分文件**
+      落盘的（node-<tag>.json 用 `select(.tag == $t)` 收集）, 同一份转换结果里两个
+      同名出站会一起进同一个节点文件, 合并进 90-outbounds.json 就是这个 FATAL。
+      订阅里重复行是常态（同一条链接发两遍 / 两台机器同名）, 所以:
+        * 内容完全相同 -> 丢掉后一条, 计"跳过"并说明（不是静默少一个节点）;
+        * 内容不同但重名 -> 改名 <tag>-2 / -3, 两个都保留, 改名记进报告。
+    """
+    sig = json.dumps({k: v for k, v in o.items() if k != "tag"},
+                     sort_keys=True, ensure_ascii=False, default=str)
+    if sig in seen_sig:
+        _skip_note(rep, "重复节点已去重: 本次导入里有内容完全相同的出站"
+                        "（同名重复出站会让内核 `duplicate outbound tag` 整份拒收）")
+        return False
+    seen_sig.add(sig)
+    base = str(o.get("tag") or "node")
+    if base in used_tags:
+        n = 2
+        while "%s-%d" % (base, n) in used_tags:
+            n += 1
+        o["tag"] = "%s-%d" % (base, n)
+        rep.setdefault("renamed_tags", []).append({"from": base, "to": o["tag"]})
+    used_tags.add(str(o.get("tag")))
+    return True
+
+
+# --------------------------------------------------------------------------
 # 传输层
 # --------------------------------------------------------------------------
+def _strip_early_data(path):
+    """httpupgrade 的 path 去掉 `?ed=2048`（早期数据）。
+
+    sing-box 的 httpupgrade **不支持 early data**, 且服务端按 path 精确匹配 ——
+    带着 `?ed=` 过去就是 404（lib.sh:933、:1002 两处注释都写明了）。别的 query
+    参数一律不动: 只在"整段 query 全是 ed"时才裁, 不做猜。
+    """
+    p, sep, q = str(path or "").partition("?")
+    if not sep:
+        return str(path or "/") or "/"
+    chunks = [c for c in q.split("&") if c]
+    if chunks and all(c.split("=", 1)[0].lower() == "ed" for c in chunks):
+        return p or "/"
+    return str(path)
+
+
 def transport_from_clash(d):
     """mihomo 的 network/ws-opts/grpc-opts/h2-opts -> (transport, 写不出的传输名)。
 
     ★ 三种返回, 语义必须分清（历史缺陷就是在这里"不认识 → 当成 tcp"）:
         (dict, None)  能忠实写出
         (None, None)  显式 tcp/raw/空 —— 内核默认就是 tcp, 语义一致, 不写 transport 段
-        (None, name)  写不出（xhttp / mkcp / httpupgrade / 任何没见过的名字）
+        (None, name)  写不出（xhttp / mkcp / 任何没见过的名字）
     """
     net = (d.get("network") or "").strip().lower()
     if net in _TCP_NET:
@@ -266,14 +537,20 @@ def transport_from_clash(d):
     if net in ("ws", "websocket"):
         ws = d.get("ws-opts") or {}
         # mihomo **没有** network: httpupgrade —— 它把 httpupgrade 写成
-        # `network: ws` + `ws-opts.v2ray-http-upgrade: true`（本仓库 to_mihomo.py 也这么发）。
-        # 只按 ws 读 = 把 httpupgrade 静默换成 ws, 同样是"看着对、连不上"。
-        if _to_bool(ws.get("v2ray-http-upgrade")) or _to_bool(d.get("v2ray-http-upgrade")) \
-                or _to_bool(d.get("http-upgrade")):
-            return None, "httpupgrade"
+        # `network: ws` + `ws-opts.v2ray-http-upgrade: true`（本仓库 to_mihomo.py
+        # 也这么发）。内核有独立的 transport type "httpupgrade"（发 HTTP/1.1
+        # Upgrade 头, 不是 WebSocket 升级）, 当成 ws 是"看着对、连不上"。
+        # 原文识别这里原来直接 (None, "httpupgrade") 拒收 —— 2026-12 起真写（V-12）。
         path = ws.get("path") or d.get("ws-path") or "/"
         hdrs = (ws.get("headers") or {})
         host = hdrs.get("Host") or d.get("ws-headers", {}).get("Host")
+        if _to_bool(ws.get("v2ray-http-upgrade")) or _to_bool(d.get("v2ray-http-upgrade")) \
+                or _to_bool(d.get("http-upgrade")):
+            t["type"] = "httpupgrade"
+            t["path"] = _strip_early_data(path)
+            if host:
+                t["host"] = host
+            return t, None
         t["type"] = "ws"
         t["path"] = path or "/"
         if host:
@@ -338,17 +615,38 @@ def clash_to_outbound(d, prefix=""):
             tls["insecure"] = True
         if d.get("alpn"):
             tls["alpn"] = _as_list(d["alpn"])
-        fp = d.get("client-fingerprint") or d.get("fingerprint")
-        if fp and fp not in ("random", ""):
+        # ★ 只有 client-fingerprint 才是 uTLS 指纹。mihomo 的 `fingerprint` 是
+        #   **证书 DER 的 sha256**（64 位 hex）, 原样搬进 tls.utls.fingerprint
+        #   实测 `FATAL unknown uTLS fingerprint`, 整份配置作废。它是 sing-box
+        #   的 certificate_public_key_sha256 的"近亲", 但算法/编码都不同
+        #   （SPKI vs 证书 DER、base64 vs hex）, 没有证书文件就转不了 ——
+        #   显式声明损失, 绝不猜。
+        fp_raw = d.get("client-fingerprint")
+        fp = _norm_utls_fp(fp_raw)
+        if fp and fp not in _RANDOM_FPS:
             tls["utls"] = {"enabled": True, "fingerprint": fp}
+        elif fp_raw:
+            ob.setdefault(_LOSS_KEY, []).append(_utls_loss_note(fp_raw, False))
+        if d.get("fingerprint"):
+            ob.setdefault(_LOSS_KEY, []).append(
+                {"feature": "standard:certificate_public_key_sha256", "source": "to_sb",
+                 "what": ("mihomo 的 fingerprint（证书 DER 的 sha256 hex）无法离线转成 "
+                          "sing-box 的 tls.certificate_public_key_sha256（base64 的 "
+                          "SPKI sha256, 需要证书文件现算）, 没有写 pin; 这条节点走常规"
+                          "证书校验 —— 服务端若是自签证书, 表现就是连不上")})
         ro = d.get("reality-opts") or {}
         if ro:
-            r = {"enabled": True}
-            if ro.get("public-key"):
-                r["public_key"] = ro["public-key"]
+            # REALITY 缺公钥 = 内核 `FATAL invalid public_key`（整份配置作废）
+            bad = _reality_refusal(ro.get("public-key") or ro.get("public_key"))
+            if bad:
+                ob[_REFUSE_KEY] = bad
+                return ob
+            r = {"enabled": True, "public_key": ro.get("public-key") or ro.get("public_key")}
             if ro.get("short-id"):
                 r["short_id"] = ro["short-id"]
             tls["reality"] = r
+            # REALITY 必须带 uTLS（内核 FATAL: uTLS is required by reality client）
+            _ensure_reality_utls(tls, fp)
 
     # ECH（mihomo 的 ech-opts）: 语义是"运行时按域名去查 DNS(HTTPS/SVCB 记录)拿
     # ECHConfig"。sing-box 的 tls.ech.config 只吃**静态 PEM** —— 转换器不联网, 取不到;
@@ -481,6 +779,10 @@ def uri_to_outbound(line, prefix=""):
     # 里就会红。
     if scheme == "socks5":
         scheme = "socks"
+    # 认得出、但故意不导出（naive / shadowtls）: 返回 None 让上层记"跳过 + 原因"
+    # —— 具体原因在 _SKIP_SCHEMES, 由 convert() 的逐行循环取。
+    if scheme in _SKIP_SCHEMES:
+        return None
     if scheme in ("vless", "trojan", "ss", "socks", "http", "hysteria2", "hy2",
                   "tuic", "anytls", "snell"):
         return _std_uri(scheme, rest, frag, prefix)
@@ -514,6 +816,7 @@ def _vmess_uri(rest, frag, prefix):
     if not ob["server"] or not ob["server_port"]:
         return None
     tls = {}
+    losses = []
     tlsmode = str(d.get("tls", "")).lower()
     if tlsmode in ("tls", "true", "1", "reality"):
         # ★ tls 段写出来就必须带 enabled（理由同 clash 侧: 缺了它, vless/trojan 会被
@@ -524,17 +827,36 @@ def _vmess_uri(rest, frag, prefix):
             # vmess/trojan + REALITY 的链接: tls 段只"借"目标站点的握手, 真正的
             # 身份校验在 pbk/sid 上。原来这里只认 tls/true/1, 于是 REALITY 链接
             # 被当**明文** vmess 导入 —— 内核不报错, 节点却永远连不通。
-            r = {"enabled": True}
-            if d.get("pbk"):
-                r["public_key"] = d["pbk"]
-            if d.get("sid"):
-                r["short_id"] = d["sid"]
+            # 缺 pbk / pbk 非法 -> 内核 `FATAL invalid public_key` 整份拒收, 只能拒绝这条。
+            pbk = d.get("pbk") or d.get("public_key") or d.get("publicKey") or ""
+            bad = _reality_refusal(pbk)
+            if bad:
+                ob[_REFUSE_KEY] = bad
+                return ob
+            r = {"enabled": True, "public_key": pbk}
+            sid = d.get("sid") or d.get("short_id") or d.get("shortId") or ""
+            if sid:
+                r["short_id"] = sid
             tls["reality"] = r
         if d.get("alpn"):
             tls["alpn"] = str(d["alpn"]).split(",")
-        fp = d.get("fp")
-        if fp and fp not in ("", "random"):
+        fp_raw = d.get("fp")
+        fp = _norm_utls_fp(fp_raw)
+        if fp and fp not in _RANDOM_FPS:
             tls["utls"] = {"enabled": True, "fingerprint": fp}
+        elif fp_raw and fp not in _RANDOM_FPS:
+            losses.append(_utls_loss_note(fp_raw, bool(tls.get("reality"))))
+        # REALITY 必须带 uTLS（内核 FATAL: uTLS is required by reality client）
+        _ensure_reality_utls(tls, fp_raw)
+        # 证书钉扎: vmess JSON 里可能带 pinSHA256 / certificate_public_key_sha256
+        # （本面板 selfsign 的 JSON 产物就是这么写的; 链接里虽然不带, 但第三方
+        # 客户端发的 vmess JSON 会带 → 同一个字段名就顺手认了）
+        pin_raw = _dict_ci(d, *_PIN_ALIASES)
+        pin = _valid_pin(pin_raw) if pin_raw else ""
+        if pin:
+            tls["certificate_public_key_sha256"] = pin
+        elif pin_raw:
+            losses.append(_pin_loss_note(pin_raw))
     ech = d.get("ech")
     if ech:
         if tls and _is_ech_pem(ech):
@@ -543,10 +865,20 @@ def _vmess_uri(rest, frag, prefix):
             ob[_ECH_KEY] = _ech_ref("vmess JSON ech", raw=str(ech))
     if tls:
         ob["tls"] = tls
+    if losses:
+        ob.setdefault(_LOSS_KEY, []).extend(losses)
     net = (d.get("net") or "tcp").lower()
     if net in ("ws", "websocket"):
         ob["transport"] = {"type": "ws", "path": d.get("path") or "/",
                            "headers": {"Host": d.get("host") or ob["server"]}}
+    elif net == "httpupgrade":
+        # vmess 的 httpupgrade: JSON 里 net=httpupgrade + path/host。
+        # 内核 schema 见文件头 _TCP_NET 那段注释（host 字符串与 headers 都认）。
+        tr = {"type": "httpupgrade", "path": _strip_early_data(d.get("path") or "/")}
+        hv = d.get("host") or d.get("sni")
+        if hv:
+            tr["host"] = hv
+        ob["transport"] = tr
     elif net == "grpc":
         ob["transport"] = {"type": "grpc", "service_name": d.get("path") or ""}
     elif net == "h2":
@@ -695,28 +1027,61 @@ def _std_uri(scheme, rest, frag, prefix):
         ob["password"] = user
 
     # TLS / Reality
+    # ★ 这一段的顺序与"谁优先"是硬约束, 别随手调:
+    #     reality → 强制补 utls（否则内核 FATAL "uTLS is required by reality client"）,
+    #     pin      → 优先于 insecure（两个一起写等于什么都校验都放弃）,
+    #     insecure → 没有 pin 时保持既有语义（只有显式 1/true 才算）。
     tls = {}
+    losses = []
     if sec in ("tls", "reality", "xtls"):
         tls["enabled"] = True
         sni = qd.get("sni") or qd.get("host") or qd.get("peer") or host
         tls["server_name"] = sni
         if sec == "reality":
-            r = {"enabled": True}
-            if qd.get("pbk"):
-                r["public_key"] = qd["pbk"]
+            pbk = qd.get("pbk") or qd.get("public_key") or qd.get("publicKey") or ""
+            bad = _reality_refusal(pbk)
+            if bad:
+                ob[_REFUSE_KEY] = bad
+                return ob
+            r = {"enabled": True, "public_key": pbk}
+            sid = qd.get("sid") or qd.get("short_id") or qd.get("shortId") or ""
+            if sid:
+                r["short_id"] = sid
+            tls["reality"] = r
+        if qd.get("alpn"):
+            tls["alpn"] = qd["alpn"].split(",")
+        fp_raw = qd.get("fp")
+        fp = _norm_utls_fp(fp_raw)
+        if fp and fp not in _RANDOM_FPS:
+            tls["utls"] = {"enabled": True, "fingerprint": fp}
+        elif fp_raw and fp not in _RANDOM_FPS:
+            # 名字不认识: 写进去 = FATAL unknown uTLS fingerprint（实测）, 不写
+            losses.append(_utls_loss_note(fp_raw, bool(tls.get("reality"))))
+        _ensure_reality_utls(tls, fp_raw)
+        _apply_insecure(tls, q)
+        _apply_tls_pin(tls, q, losses)
+    elif scheme in ("hysteria2", "hy2", "tuic", "anytls"):
+        tls = {"enabled": True, "server_name": qd.get("sni") or qd.get("peer") or host}
+        # ★ AnyTLS + REALITY（V-11）: anytls.sh:288 的链接是
+        #     anytls://pw@ip:port?sni=..&insecure=0&pbk=..&sid=..
+        #   它**不带 security 参数**（anytls 没有这个概念）, 所以只认 security
+        #   的旧实现把 pbk/sid 整对丢掉 → 导入成纯 TLS, 报告还是"成功=1",
+        #   节点必然连不上（KB §5.1 / §11-2）。这里按 pbk 是否存在判定。
+        #   无 pbk 时**保持纯 TLS 行为完全不变**（不写 reality / 不写 utls）。
+        if scheme == "anytls" and qd.get("pbk"):
+            pbk = qd["pbk"]
+            bad = _reality_refusal(pbk)
+            if bad:
+                ob[_REFUSE_KEY] = bad
+                return ob
+            r = {"enabled": True, "public_key": pbk}
             if qd.get("sid"):
                 r["short_id"] = qd["sid"]
             tls["reality"] = r
-        if qd.get("allowInsecure", "").lower() in ("1", "true") or qd.get("insecure", "").lower() in ("1", "true"):
-            tls["insecure"] = True
-        if qd.get("alpn"):
-            tls["alpn"] = qd["alpn"].split(",")
-        if qd.get("fp") and qd["fp"] not in ("", "random"):
-            tls["utls"] = {"enabled": True, "fingerprint": qd["fp"]}
-    elif scheme in ("hysteria2", "hy2", "tuic", "anytls"):
-        tls = {"enabled": True, "server_name": qd.get("sni") or qd.get("peer") or host}
-        if qd.get("insecure", "").lower() in ("1", "true"):
-            tls["insecure"] = True
+            # 只补 reality 不补 utls 会被内核整份拒收（V-74 前提）
+            _ensure_reality_utls(tls, qd.get("fp"))
+        _apply_insecure(tls, q)
+        _apply_tls_pin(tls, q, losses)
     # ECH: sing-box 只认 PEM。X 侧链接写的是 "域名+DoH"（运行时去查该域名的
     # HTTPS/SVCB 记录拿 ECHConfig）, mihomo 是 ech-opts（同一种 DNS 形态）。
     # 转换器不联网 → 取不到; 也绝不把域名/base64 写进 tls.ech.config
@@ -730,6 +1095,8 @@ def _std_uri(scheme, rest, frag, prefix):
             ob[_ECH_KEY] = _ech_ref("链接 ech 参数", raw=ech_raw)
     if tls:
         ob["tls"] = tls
+    if losses:
+        ob.setdefault(_LOSS_KEY, []).extend(losses)
 
     # 传输
     if net in ("ws", "websocket"):
@@ -739,6 +1106,19 @@ def _std_uri(scheme, rest, frag, prefix):
         elif qd.get("sni"):
             tr["headers"] = {"Host": qd["sni"]}
         ob["transport"] = tr
+    elif net == "httpupgrade":
+        # V-12: 服务端 lib.sh:1008 一直在发 `type=httpupgrade` 的链接, 这里一直
+        # 归进"写不出"闸门 → 自家节点经链接导入 = 0 节点。内核 1.14.1 对
+        #   {"type":"httpupgrade","path":..,"host":..}
+        # 实测 check 通过（host 字符串 / headers.Host / 两者都有 三种形态都过）。
+        # 用 host 字符串: 与 lib.sh sb_transport_json_client 的产物同形,
+        # to_mihomo.py:300-304 也按 tr["host"] 反解成 ws + v2ray-http-upgrade。
+        tr = {"type": "httpupgrade",
+              "path": _strip_early_data(up.unquote(qd.get("path") or "/"))}
+        hv = qd.get("host") or qd.get("sni")
+        if hv:
+            tr["host"] = hv
+        ob["transport"] = tr
     elif net == "grpc":
         ob["transport"] = {"type": "grpc",
                            "service_name": up.unquote(qd.get("serviceName") or qd.get("path") or "")}
@@ -747,7 +1127,7 @@ def _std_uri(scheme, rest, frag, prefix):
                            "path": up.unquote(qd.get("path") or "/"),
                            "host": [qd.get("host") or qd.get("sni") or host]}
     elif net not in _TCP_NET:
-        # xhttp / mkcp / httpupgrade / 任何没见过的传输: 绝不静默当 tcp。
+        # xhttp / mkcp / 任何没见过的传输: 绝不静默当 tcp。
         ob[_TR_KEY] = net
     return ob
 
@@ -761,7 +1141,14 @@ def _std_uri(scheme, rest, frag, prefix):
 # --------------------------------------------------------------------------
 # 输入分类
 # --------------------------------------------------------------------------
-URI_RE = re.compile(r"^(vmess|vless|trojan|ss|socks5?|http|hysteria2|hy2|tuic|anytls|snell)://", re.I)
+# ★ 这张表必须同时满足两件事, 加 scheme 前先想清楚要哪一种:
+#   1. "能导出的" -> 这里要有, uri_to_outbound 的分派要有, _std_uri 要有分支;
+#   2. "认得出但故意不导出的" -> 这里要有（否则整份文件判"格式未知 共=0",
+#      连一条跳过记录都没有 —— V-13）, 由 _SKIP_SCHEMES 给出具体原因。
+# 2026-12 补的 naive+https / naive+quic / shadowtls 属于第 2 类。
+URI_RE = re.compile(
+    r"^(vmess|vless|trojan|ss|socks5?|http|hysteria2|hy2|tuic|anytls|snell"
+    r"|naive\+https|naive\+quic|naive|shadowtls)://", re.I)
 
 
 def looks_base64_sub(text):
@@ -805,11 +1192,19 @@ def convert(data, prefix=""):
         """
         tr_ref = ob.pop(_TR_KEY, None)
         ech_ref = ob.pop(_ECH_KEY, None)
+        loss_ref = ob.pop(_LOSS_KEY, None) or []
+        refuse = ob.pop(_REFUSE_KEY, None)
         if tr_ref:
             _note(_unwritable_reason(tr_ref, None))
             return False
+        if refuse:
+            _note(refuse)
+            return False
         if ech_ref:
             rep.setdefault("conversion_losses", []).append(_ech_loss_note(ech_ref))
+        # pin / uTLS 这类"节点保留、能力没搬过去"的损失: 逐条显式声明
+        for d in loss_ref:
+            rep.setdefault("conversion_losses", []).append(d)
         return True
 
     text = data.decode("utf-8", "replace") if isinstance(data, bytes) else data
@@ -862,6 +1257,7 @@ def convert(data, prefix=""):
     if lines and sum(1 for l in lines if URI_RE.match(l.strip())) >= max(1, len(lines) // 2):
         rep["format"] = "share-uri"
         obs = []
+        used_tags, seen_sig = set(), set()
         for l in lines:
             l = l.strip()
             if not l:
@@ -872,6 +1268,18 @@ def convert(data, prefix=""):
             #   13 行, 而 to_sb 报 `共=11` —— naive+https 与 shadowtls 这两行就是
             #   这样消失的; M 那边同理。注释行(`#`)是有意不算的, 走下面那支。
             if l.startswith("#"):
+                continue
+            # ★ "认得出但故意不导出"的协议（naive / shadowtls）: 先记"跳过 + 具体
+            #   原因"再 continue。它们的 scheme 现在也在 URI_RE 里（否则整份文件
+            #   会落到"格式未知 共=0", 一条解释都没有 —— V-13）。
+            sk = _skip_scheme_reason(l)
+            if sk:
+                rep["total"] += 1
+                # 机器可读的计数（--compat-report 里能直接看出跳了哪几类）
+                _sch = l.split("://", 1)[0].lower()
+                _ss = rep.setdefault("skip_schemes", {})
+                _ss[_sch] = _ss.get(_sch, 0) + 1
+                _note(sk)
                 continue
             if not URI_RE.match(l):
                 rep["total"] += 1
@@ -889,6 +1297,8 @@ def convert(data, prefix=""):
             # 原文链接一并交给 compat: 它是"节点是什么"的唯一可信来源
             # （to_sb 遇到没写的传输是静默降级, 只看出站看不出问题）
             if not _keep(o, uri=l, tag=o.get("tag")):
+                continue
+            if not _accept_unique(o, used_tags, seen_sig, rep):
                 continue
             obs.append(o)
             rep["ok"] += 1
@@ -916,6 +1326,7 @@ def _skip_note(rep, msg):
 def _from_clash_list(lst, prefix, rep, _keep=None):
     rep["total"] = len(lst)
     obs = []
+    used_tags, seen_sig = set(), set()
     for d in lst:
         try:
             o = clash_to_outbound(d, prefix)
@@ -927,6 +1338,9 @@ def _from_clash_list(lst, prefix, rep, _keep=None):
         # mihomo 的 proxies 里没有分享原文（除了 yaml 片段本身）, 所以只能用出站判;
         # 原始片段由 compat 的 raw_fields 保真（不变式 I1）。
         if _keep is not None and not _keep(o, tag=o.get("tag")):
+            continue
+        # 重名/重复: mihomo 的 proxies 里重名很常见（同一份订阅里的多台机器同名）
+        if not _accept_unique(o, used_tags, seen_sig, rep):
             continue
         obs.append(o)
         rep["ok"] += 1
@@ -964,6 +1378,11 @@ def main():
         sys.stderr.write("[to_sb] 转换损失 %d 条（能力没搬过去, 已保留节点并显式声明）: %s\n"
                          % (len(rep["conversion_losses"]),
                             "；".join(d["what"][:90] for d in rep["conversion_losses"][:3])))
+    if rep.get("renamed_tags"):
+        sys.stderr.write("[to_sb] 重名出站已改名 %d 条（内核 duplicate tag = 整份配置 FATAL）: %s\n"
+                         % (len(rep["renamed_tags"]),
+                            ", ".join("%s->%s" % (d["from"], d["to"])
+                                      for d in rep["renamed_tags"][:5])))
     # compat 全量结果（losses / unknowns / extensions / raw_uri 都在里面）落盘一份,
     # 给 client.sh 打印与事后核对用 —— 节点文件里**绝不能**塞这些键, 内核会拒绝。
     if report:
