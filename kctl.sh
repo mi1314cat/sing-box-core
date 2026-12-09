@@ -15,6 +15,8 @@
 #   kctl.sh client remove --source-id <ID> [--json]
 #   kctl.sh client check|apply [--json]
 #   kctl.sh server nodes [--json]
+#   kctl.sh server config validate [--json]
+#   kctl.sh server node export [--name <tag>] [--json]
 #   kctl.sh server node create --proto <id> --port <N> [--domain D] [--json]
 #                                 [--cert reality|self] [--prefix P] [--flow vision|none]
 #                                 [--server-addr <ADDR|auto>]
@@ -183,10 +185,20 @@ cmd_capabilities() {
     _mod="$ROOT/conf/vless.sh"; [[ -f "$_mod" ]] || _mod="$ROOT/src/conf/vless.sh"
     if [[ -x "$_bin" && -f "$_mod" ]]; then cr="true"; crr=""; crp='["vless"]'; fi
   fi
+  # server.config.validate: 需要服务端组件 + config/ 目录 + 可执行内核（单文件 check）
+  # server.node.export:   只需要 config/ 目录（纯读文件名/端口，不跑内核）
+  local vok="false" eok="false" vrr="未安装服务端组件" err="未安装服务端组件"
+  if [[ "$srv" == "true" && -d "$ROOT/config" ]]; then
+    eok="true"; err=""
+    _bin="$(bin_path)" || _bin="$ROOT/sing-box"
+    if [[ -x "$_bin" ]]; then vok="true"; vrr=""
+    else vrr="未找到可执行的 sing-box 内核二进制"; fi
+  fi
   emit "$(python3 - "$role" "$imp" "$list" "$rem" "$srv" "$SCHEMA" "$CLIENT_ROOT_DIR" \
-            "$cr" "$crr" "$crp" <<'PY'
+            "$cr" "$crr" "$crp" "$vok" "$vrr" "$eok" "$err" <<'PY'
 import json, sys
-role, imp, lst, rem, srv, schema, croot, cr, crr, crp = sys.argv[1:11]
+(role, imp, lst, rem, srv, schema, croot, cr, crr, crp,
+ vok, vrr, eok, err) = sys.argv[1:15]
 b = (lambda s: s == "true")
 crp = json.loads(crp) if crp else []
 print(json.dumps({
@@ -237,6 +249,17 @@ print(json.dumps({
                            "auto": ["uuid", "reality_keypair", "selfsigned_cert", "port"] if b(cr) else [],
                            "argv": ["--proto", "--port", "--domain"] if b(cr) else [],
                            "reason": None if b(cr) else crr},
+    # 单文件校验: 本版内核只有 `sing-box check -c <file>`, 没有目录合并语义;
+    # 支持度要求"服务端组件 + config/ + 可执行内核"三者齐备。
+    "server.config.validate": {"supported": b(vok), "since": 1 if b(vok) else None,
+                           "mode": "per-file",
+                           "argv": ["--json"] if b(vok) else [],
+                           "reason": None if b(vok) else vrr},
+    # 元数据导出: 只读文件名/协议前缀/端口, 输出永不包含密钥字段。
+    "server.node.export": {"supported": b(eok), "since": 1 if b(eok) else None,
+                           "secrets_included": False,
+                           "argv": ["--name", "--json"] if b(eok) else [],
+                           "reason": None if b(eok) else err},
     "service.control":    {"supported": True, "since": 1},
   },
   "prefix": {"client": "SB_SUBS_PREFIX", "server": "SB_SERVER_NAME"},
@@ -561,6 +584,140 @@ PY
   emit "$out" "ok"
 }
 
+# ------------------------------------------------------------------ server config validate
+# 本版内核**按单文件**校验：`sing-box check -c <file>`（没有 `-C <dir>` 的合并语义，
+# 目录模式是 1.12+ 才有的行为差异，这里不依赖它）。因此对 config/*.json 逐个 check，
+# **全部** rc=0 才 valid:true；只要有一个失败就 INVALID_CONFIG(1) 并带 failures[]。
+VALIDATE_TAIL_BYTES=400   # output_tail 只保留末尾若干字节，防止把整份 stderr 灌进 JSON
+
+cmd_server_config() {
+  local sub="${1:-}"; shift || true
+  case "$sub" in
+    validate) cmd_server_config_validate "$@" ;;
+    "")       _json_fail INVALID_ARGUMENT "缺少 config 子命令 (validate)" "null" 2 ;;
+    *)        _json_fail UNSUPPORTED "server config $sub 未实现" "null" 3 ;;
+  esac
+}
+
+cmd_server_config_validate() {
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --json) shift ;;
+      *) _json_fail INVALID_ARGUMENT "未知参数: $1" "null" 2 ;;
+    esac
+  done
+  [[ -d "$ROOT/config" ]] || _json_fail UNSUPPORTED "未安装服务端组件（缺少 config/）" "null" 3
+  local bin
+  bin="$(bin_path)" || _json_fail UNSUPPORTED "未找到可执行的 sing-box 内核二进制（先安装内核）" "null" 3
+  local cdir; cdir="$(cd "$ROOT/config" && pwd)"
+  local -a files=(); local f
+  for f in "$cdir"/*.json; do [[ -f "$f" ]] && files+=("$f"); done
+  # 空集合不报 valid:true —— 那等于把"没校验任何东西"说成校验通过（假成功）。
+  (( ${#files[@]} )) || _json_fail UNSUPPORTED "config/ 下没有 *.json 可校验" "null" 3
+
+  local resf="/tmp/.kctl-validate.$$" msgf="/tmp/.kctl-vmsg.$$" out rc
+  : > "$resf"
+  for f in "${files[@]}"; do
+    out="$("$bin" check -c "$f" 2>&1)"; rc=$?
+    python3 -c 'import json, sys
+print(json.dumps({"file": sys.argv[1], "rc": int(sys.argv[2]),
+                  "output_tail": sys.argv[3].strip()[-int(sys.argv[4]):]}, ensure_ascii=False))' \
+      "$f" "$rc" "$out" "$VALIDATE_TAIL_BYTES" >> "$resf"
+  done
+  out="$(python3 - "$cdir" "$resf" "$msgf" "$VALIDATE_TAIL_BYTES" <<'PY'
+import json, sys
+cdir, resf, msgf, tailn = sys.argv[1:5]
+recs = [json.loads(l) for l in open(resf, encoding="utf-8") if l.strip()]
+fails = [{"file": r["file"], "output_tail": r["output_tail"]}
+         for r in recs if r["rc"] != 0]
+doc = {"kernel": "sing-box", "config": cdir, "valid": not fails,
+       "cmd": "sing-box check -c <file>", "output_tail": ""}
+if fails:
+    doc["failures"] = fails
+    doc["checked"] = len(recs)
+    doc["failed"] = len(fails)
+open(msgf, "w", encoding="utf-8").write("%d/%d" % (len(fails), len(recs)))
+print(json.dumps(doc, ensure_ascii=False))
+PY
+)"
+  local nfail; nfail="$(cat "$msgf" 2>/dev/null)"
+  rm -f "$resf" "$msgf"
+  if [[ "${nfail%%/*}" == "0" ]]; then
+    emit "$out" "valid"
+    return 0
+  fi
+  _json_fail INVALID_CONFIG "配置校验失败: ${nfail} 个文件未通过 sing-box check" "$out" 1
+}
+
+# ------------------------------------------------------------------ server node export
+# 只导出**元数据索引**：name / protocol / port / 绝对路径。实现上从不读取 users、
+# password、private_key、short_id 等字段，输出字典也只有白名单四个键；
+# 末尾再 grep 一遍做二次防线（发现敏感字段名就 INTERNAL，宁可失败也不带出去）。
+cmd_server_node_export() {
+  local name=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --name) _need_value --name "$#" "${2:-}"; name="$2"; shift 2 ;;
+      --json) shift ;;
+      *) _json_fail INVALID_ARGUMENT "未知参数: $1" "null" 2 ;;
+    esac
+  done
+  [[ -d "$ROOT/config" ]] || _json_fail UNSUPPORTED "未安装服务端组件（缺少 config/）" "null" 3
+  local cdir; cdir="$(cd "$ROOT/config" && pwd)"
+  local listf="/tmp/.kctl-export.$$"
+  server_node_files > "$listf"
+  local out
+  out="$(python3 - "$cdir" "$listf" "$name" <<'PY'
+import json, os, sys
+cdir, listf, want = sys.argv[1:4]
+nodes, skipped = [], 0
+for line in open(listf, encoding="utf-8"):
+    p = line.strip()
+    if not p:
+        continue
+    base = os.path.basename(p)
+    stem = base[:-5] if base.endswith(".json") else base
+    # 协议 = 文件名前缀（vless-01.json -> vless）；无 '-' 时退回整个 stem
+    proto = stem.split("-", 1)[0]
+    try:
+        doc = json.load(open(p, encoding="utf-8"))
+    except Exception:
+        skipped += 1         # 读不出来的分片不当成节点导出（不猜端口、不报假节点）
+        continue
+    ibs = doc.get("inbounds") or []
+    port = ibs[0].get("listen_port") if (ibs and isinstance(ibs[0], dict)) else None
+    nodes.append({"name": stem, "protocol": proto, "port": port,
+                  "config": os.path.join(cdir, base)})
+if want:
+    nodes = [n for n in nodes if n["name"] == want]
+out = {"nodes": nodes}
+if skipped:
+    out["skipped_unreadable"] = skipped
+print(json.dumps(out, ensure_ascii=False))
+PY
+)"
+  rm -f "$listf"
+  local cnt
+  cnt="$(printf '%s' "$out" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["nodes"]))')"
+  if [[ "$cnt" == "0" && -n "$name" ]]; then
+    _json_fail NOT_FOUND "未找到节点: $name" \
+      "$(python3 -c 'import json,sys; print(json.dumps({"name": sys.argv[1]}, ensure_ascii=False))' "$name")" 4
+  fi
+  # 二次防线：白名单结构本不该出现这些词；出现即视为缺陷，拒绝输出。
+  if printf '%s' "$out" | grep -Eq 'uuid|password|private_key|short_id'; then
+    _json_fail INTERNAL "导出结果含敏感字段名，已拒绝输出" "null" 1
+  fi
+  emit "$(python3 - "$out" <<'PY'
+import json, sys
+doc = json.loads(sys.argv[1])
+data = {"kernel": "sing-box", "secrets_included": False, "nodes": doc["nodes"]}
+if doc.get("skipped_unreadable"):
+    data["skipped_unreadable"] = doc["skipped_unreadable"]
+print(json.dumps(data, ensure_ascii=False))
+PY
+)" "exported"
+}
+
 # ------------------------------------------------------------------ service
 cmd_service() {
   local op="${1:-status}"
@@ -756,7 +913,8 @@ cmd_server_node() {
   local sub="${1:-}"; shift || true
   case "$sub" in
     create) cmd_server_node_create "$@" ;;
-    "")     _json_fail INVALID_ARGUMENT "缺少 node 子命令 (create)" "null" 2 ;;
+    export) cmd_server_node_export "$@" ;;
+    "")     _json_fail INVALID_ARGUMENT "缺少 node 子命令 (create|export)" "null" 2 ;;
     *)      _json_fail UNSUPPORTED "server node $sub 未实现" "null" 3 ;;
   esac
 }
@@ -789,6 +947,7 @@ case "$CMD" in
     sub="${1:-}"; shift || true
     case "$sub" in
       nodes)  cmd_server_nodes ;;
+      config) cmd_server_config "$@" ;;
       node)   cmd_server_node "$@" ;;
       "")     _json_fail INVALID_ARGUMENT "缺少 server 子命令" "null" 2 ;;
       *)      _json_fail UNSUPPORTED "server $sub 未实现" "null" 3 ;;
