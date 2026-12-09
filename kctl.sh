@@ -19,7 +19,10 @@
 #   kctl.sh server node export [--name <tag>] [--json]
 #   kctl.sh server node create --proto <id> --port <N> [--domain D] [--json]
 #                                 [--cert reality|self] [--prefix P] [--flow vision|none]
-#                                 [--server-addr <ADDR|auto>]
+#                                 [--server-addr <ADDR|auto>] [--params '<json>']
+#   kctl.sh server node schema --proto <id> [--json]
+#                                 内核自报字段表（字段/枚举/默认值/预置/show_if，只读无副作用）
+#                                 create --params 的键 = fields[].name，未知键 INVALID_ARGUMENT(2)
 #   kctl.sh server upgrade [--to <ver>] [--dry-run] [--status] [--json]
 #                                 （备份 → 升级 → 验证 → 失败自动回滚 → 日志）
 #   kctl.sh service status|start|stop|restart [--json]
@@ -187,6 +190,14 @@ cmd_capabilities() {
     _mod="$ROOT/conf/vless.sh"; [[ -f "$_mod" ]] || _mod="$ROOT/src/conf/vless.sh"
     if [[ -x "$_bin" && -f "$_mod" ]]; then cr="true"; crr=""; crp='["vless"]'; fi
   fi
+  # server.node.schema 只读脚本里的守卫表: 不需要内核二进制、不需要 root。
+  local sc="false" scr="未安装服务端组件" _lib
+  if [[ "$srv" == "true" ]]; then
+    scr="未找到协议模块或参数层 lib.sh"
+    _mod="$ROOT/conf/vless.sh"; [[ -f "$_mod" ]] || _mod="$ROOT/src/conf/vless.sh"
+    _lib="$ROOT/conf/lib.sh";   [[ -f "$_lib" ]] || _lib="$ROOT/src/conf/lib.sh"
+    if [[ -f "$_mod" && -f "$_lib" ]]; then sc="true"; scr=""; fi
+  fi
   # server.config.validate: 需要服务端组件 + config/ 目录 + 可执行内核（单文件 check）
   # server.node.export:   只需要 config/ 目录（纯读文件名/端口，不跑内核）
   # server.upgrade:       额外要求"非交互升级入口" conf/core.sh（没有它就只能 UNSUPPORTED）
@@ -207,10 +218,10 @@ cmd_capabilities() {
     fi
   fi
   emit "$(python3 - "$role" "$imp" "$list" "$rem" "$srv" "$SCHEMA" "$CLIENT_ROOT_DIR" \
-            "$cr" "$crr" "$crp" "$vok" "$vrr" "$eok" "$err" "$upok" "$uprr" <<'PY'
+            "$cr" "$crr" "$crp" "$vok" "$vrr" "$eok" "$err" "$upok" "$uprr" "$sc" "$scr" <<'PY'
 import json, sys
 (role, imp, lst, rem, srv, schema, croot, cr, crr, crp,
- vok, vrr, eok, err, upok, uprr) = sys.argv[1:17]
+ vok, vrr, eok, err, upok, uprr, sc, scr) = sys.argv[1:19]
 b = (lambda s: s == "true")
 crp = json.loads(crp) if crp else []
 print(json.dumps({
@@ -260,6 +271,23 @@ print(json.dumps({
                            "protocols": crp,
                            "auto": ["uuid", "reality_keypair", "selfsigned_cert", "port"] if b(cr) else [],
                            "argv": ["--proto", "--port", "--domain"] if b(cr) else [],
+                           "reason": None if b(cr) else crr},
+    # 自定义建节点试点（契约 handoff/design-2026-12-09/NODE-SCHEMA-CONTRACT.md）:
+    #   schema = 把内核已有的 SB_ARG_* 守卫表结构化导出（枚举/默认值只有内核一份）,
+    #   create --params = 把字段原路送回 SB_ARG_*。supported 只看"服务端组件 + 协议模块",
+    #   schema 本身不需要内核二进制、不需要 root、无副作用。
+    "server.node.schema": {"supported": b(sc), "since": 2,
+                           "readonly": True, "side_effects": False, "root_required": False,
+                           "argv": ["--proto", "--json"] if b(sc) else [],
+                           "protocols": crp,
+                           "field_keys": "fields[].name, 未知 key 一律拒绝",
+                           "reason": None if b(sc) else scr},
+    "server.node.create.params": {"supported": b(cr), "since": 2,
+                           "protocols": crp,
+                           "argv": ["--params", "--json"] if b(cr) else [],
+                           "unknown_key": "INVALID_ARGUMENT(2)",
+                           "receipt": ["used_defaults", "effective",
+                                       "overridden_by_flags", "warnings"],
                            "reason": None if b(cr) else crr},
     # 单文件校验: 本版内核只有 `sing-box check -c <file>`, 没有目录合并语义;
     # 支持度要求"服务端组件 + config/ + 可执行内核"三者齐备。
@@ -775,6 +803,548 @@ PY
 )" "ok"
 }
 
+# ------------------------------------------------------------------ 自定义建节点: 字段表/参数层
+# 契约: handoff/design-2026-12-09/NODE-SCHEMA-CONTRACT.md §1、§2
+#
+# 试点范围 = 内核**已经有守卫**的 SB_ARG_* 参数层（lib.sh 的 sb_arg 守卫 +
+# vless.sh 的 ask_cert 非交互分支）。字段名 = lower(SB_ARG_<NAME>)，因此
+#     params 键  ──(转大写)──►  SB_ARG_<NAME>
+# 只有这一条映射规则，没有第二张表可以漂移：schema 的 fields[] 与
+# create --params 接受的键由同一份元数据生成（见 _node_py），
+# handoff/kernel-adapters/sing-box-node-schema-selftest.sh 会逐项实测。
+#
+# **不**写进 schema 的四个 SB_ARG_*（如实留白，不装作支持）：
+#   FRAG_DELAY / MUX_MAXCONN / MUX_MINSTR / MUX_MAXSTR
+# 它们是"已开启功能"的子旋钮（fragment=1 / mux=1 之后才被 sb_arg 读到），
+# 自己没有独立守卫与校验，传非法值内核也不拒绝 —— 给它们开表单键等于承诺
+# 一件内核没保证的事。自检脚本把这份排除清单写死，内核将来增删 SB_ARG_*
+# 会立刻报警（而不是悄悄多一个没人知道的参数）。
+
+# 字段顺序 = schema 的渲染顺序 = create 发 SB_ARG_* 的顺序 = used_defaults 的顺序。
+# 必须与 _node_py 里 FIELDS 的顺序一致（自检脚本用"最小 create 的 used_defaults"
+# 与 schema.fields 逐项比对来断言，不靠人眼）。
+SB_NODE_FIELD_ORDER=(port server_name server_addr access_mode cert domain \
+  cert_file key_file transport tr_path tr_svc tr_host listen_addr flow mux fragment ech utls_fp preset)
+
+_node_conf_dir() {  # $1=proto -> 协议模块所在目录: 部署布局 conf/ 优先, 源码布局 src/conf/ 兜底
+  local p="${1:-vless}"
+  [[ -f "$ROOT/conf/$p.sh" && -f "$ROOT/conf/lib.sh" ]] && { printf '%s' "$ROOT/conf"; return 0; }
+  [[ -f "$ROOT/src/conf/$p.sh" && -f "$ROOT/src/conf/lib.sh" ]] && { printf '%s' "$ROOT/src/conf"; return 0; }
+  return 1
+}
+
+_node_kernel_version() {
+  local b
+  if b="$(bin_path)"; then "$b" version 2>/dev/null | head -1; else printf 'unknown'; fi
+}
+
+# 元数据/校验的唯一生成器。枚举与默认值**全部现读内核真源**，不手抄：
+#   transport   ← lib.sh 的 SB_TRANSPORT_HTTP + sb_ask_transport 的裸 TCP 支
+#   utls_fp     ← lib.sh 的 SB_UTLS_FINGERPRINTS / SB_DEFAULT_UTLS_FP
+#   cert        ← vless.sh ask_cert 里 case "$_mode" 的各支
+#   access_mode ← lib.sh ask_access_mode 里 case "$_am" 的各支
+#   flow        ← lib.sh sb_ask_flow 里 case "$f" 的各支（"开"那一支在前）
+#   listen_addr ← lib.sh 的 SB_LISTEN_DEFAULT
+#   presets     ← lib.sh 的 SB_PRESETS 表（按 proto 过滤）
+# 真源一旦变形（数组/分支找不到）直接失败，绝不静默产出一张过期的表。
+_node_py() { # $1=mode(schema|parse) $2=proto [其余按模式]; 见 python 里的 argv 约定
+  local mode="$1"; shift
+  local dir; dir="$(_node_conf_dir "${1:-vless}")" || return 1
+  local kv; kv="$(_node_kernel_version)"
+  python3 - "$mode" "$dir" "$ROOT" "$kv" "${CREATE_PROTOS[*]}" "$PROJECT" "$SCHEMA" "$@" <<'PY'
+import json, os, re, sys
+
+mode, confdir, root, kver, protos_s, project, schema_v = sys.argv[1:8]
+extras = sys.argv[8:]
+PROTOS = [p for p in protos_s.split() if p]
+proto = (extras[0] if extras else (PROTOS[0] if PROTOS else "vless")).strip().lower()
+
+
+def die(msg):
+    line = (str(msg).strip().splitlines() or ["unknown"])[0]
+    sys.stderr.write(line + "\n")
+    raise SystemExit(1)
+
+
+def rd(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            return fh.read()
+    except OSError:
+        die("读不到内核真源: %s" % path)
+
+
+LIBP = os.path.join(confdir, "lib.sh")
+MODP = os.path.join(confdir, proto + ".sh")
+LIB = rd(LIBP)
+def emit_error(code, msg, data, rc):
+    """错误行: code \t message \t data_json; 由 kctl.sh 交回 _json_fail 统一封装信封。"""
+    sys.stdout.write("%s\t%s\t%s\n" % (
+        code, msg.replace("\t", " ").replace("\n", " "), json.dumps(data, ensure_ascii=False)))
+    raise SystemExit(rc)
+
+
+if mode in ("schema", "parse") and proto not in PROTOS:
+    emit_error("UNSUPPORTED",
+               "协议 %s 未实现自定义建站（内核参数层当前只有: %s）" % (proto, " ".join(PROTOS)),
+               {"field": "proto", "protocols": PROTOS}, 3)
+
+_MOD = None
+
+
+def mod():
+    """协议模块按需读: proto 不在白名单时应报 UNSUPPORTED, 而不是"读不到文件"。"""
+    global _MOD
+    if _MOD is None:
+        _MOD = rd(MODP)
+    return _MOD
+
+
+def rel(path):
+    try:
+        return os.path.relpath(path, root)
+    except Exception:
+        return path
+
+
+def func_body(name, src):
+    m = re.search(r"^%s\(\)\s*\{" % re.escape(name), src, re.M)
+    if not m:
+        die("内核真源里找不到函数 %s()（问答流程变了, schema 需同步）" % name)
+    rest = src[m.end():]
+    end = re.search(r"^\}", rest, re.M)
+    if not end:
+        die("函数 %s() 没有闭合, 无法解析" % name)
+    return rest[:end.start()]
+
+
+def array(name, src):
+    m = re.search(r"^%s=\(([^)]*)\)" % re.escape(name), src, re.M)
+    if not m:
+        die("内核真源里找不到数组 %s=（枚举必须从真源生成）" % name)
+    vals = m.group(1).split()
+    if not vals:
+        die("内核真源数组 %s 为空" % name)
+    return vals
+
+
+def const(name, src):
+    m = re.search(r'^%s="([^"]*)"' % re.escape(name), src, re.M)
+    if not m:
+        die("内核真源里找不到常量 %s=" % name)
+    return m.group(1)
+
+
+def case_tokens(body, head):
+    """case <head> in 的各分支取值（跳过 * / ? 兜底支）。"""
+    m = re.search(r'case %s in\s*\n(.*?)\n\s*esac' % re.escape(head), body, re.S)
+    if not m:
+        die("函数里找不到 case %s in（真源变了）" % head)
+    out = []
+    for line in m.group(1).splitlines():
+        mm = re.match(r"""^\s*([A-Za-z0-9_*?|.\"' -]+?)\)""", line)
+        if not mm:
+            continue
+        pat = mm.group(1).strip()
+        if pat in ("*", "?"):
+            continue
+        for tok in pat.split("|"):
+            tok = tok.strip().strip('"')
+            if not tok or tok in ("*", "?"):
+                continue
+            if tok not in out:
+                out.append(tok)
+    if not out:
+        die("case %s in 里解析不出任何取值" % head)
+    return out
+
+
+def flow_values(body):
+    """sb_ask_flow 的 case "$f" 各支: 先"开"支(写 FLOW=$SB_FLOW_DEFAULT), 后"关"支。"""
+    m = re.search(r'case "\$f" in\s*\n(.*?)\n\s*esac', body, re.S)
+    if not m:
+        die('sb_ask_flow 里找不到 case "$f" in')
+    on, off = [], []
+    for line in m.group(1).splitlines():
+        mm = re.match(r"""^\s*([A-Za-z0-9_|" -]+?)\)\s*(.*)$""", line)
+        if not mm:
+            continue
+        pat, rest = mm.group(1).strip(), mm.group(2)
+        if pat in ("*", "?"):
+            continue
+        first = pat.split("|")[0].strip().strip('"')
+        if not first:
+            continue
+        if "SB_FLOW_DEFAULT" in rest:
+            on.append(first)
+        elif "return 0" in rest:
+            off.append(first)
+    vals = on + off
+    if len(vals) < 2:
+        die('sb_ask_flow 的 case 分支解析失败（开/关两支没找全）')
+    return vals
+
+
+# ---------------- 真源解析 ----------------
+TR_HTTP = array("SB_TRANSPORT_HTTP", LIB)
+TR_BODY = func_body("sb_ask_transport", LIB)
+if "tcp" not in TR_BODY:
+    die("sb_ask_transport 里已经没有裸 TCP 分支（schema 的 transport=tcp 会撒谎）")
+TR_VALUES = ["tcp"] + [v for v in TR_HTTP if v != "tcp"]
+UTLS_VALUES = array("SB_UTLS_FINGERPRINTS", LIB)
+UTLS_DEFAULT = const("SB_DEFAULT_UTLS_FP", LIB)
+if UTLS_DEFAULT not in UTLS_VALUES:
+    die("SB_DEFAULT_UTLS_FP=%s 不在 SB_UTLS_FINGERPRINTS 里" % UTLS_DEFAULT)
+LISTEN_DEFAULT = const("SB_LISTEN_DEFAULT", LIB)
+FLOW_APPLIED = const("SB_FLOW_DEFAULT", LIB)
+CERT_VALUES = case_tokens(func_body("ask_cert", mod()), '"$_mode"')
+ACCESS_VALUES = case_tokens(func_body("ask_access_mode", LIB), '"$_am"')
+FLOW_VALUES = flow_values(func_body("sb_ask_flow", LIB))
+
+
+def preset_rows():
+    m = re.search(r"^SB_PRESETS=\(\n(.*?)^\)", LIB, re.S | re.M)
+    if not m:
+        die("lib.sh 里找不到 SB_PRESETS 表")
+    rows = []
+    for line in m.group(1).splitlines():
+        s = line.strip()
+        if not s.startswith('"'):
+            continue
+        s = s.split('"')[1] if s.count('"') >= 2 else s.strip('"')
+        parts = s.split("|")
+        if len(parts) < 9:
+            continue
+        rows.append(parts)
+    return rows
+
+
+# 预置表里的证书档是内核自己写的中文/英文词, 与 schema 的 cert 取值必须显式对齐;
+# 对不上就直接失败 —— 内核新增一个证书档时不能让它悄悄漏过表单。
+PRESET_CERT = {
+    "reality": "reality",
+    "真证书": "real",
+    "real": "real",
+    "自签": "self",
+    "self": "self",
+    "selfsign": "self",
+}
+
+
+def build_presets():
+    out = []
+    for parts in preset_rows():
+        if parts[0] != proto:
+            continue
+        pid, label = parts[1], parts[2]
+        tr, mux, flow, cert = parts[3], parts[4], parts[5], parts[6]
+        desc, tag = parts[7], parts[8]
+        extra = parts[9] if len(parts) > 9 else ""
+        params = {}
+        if tr:
+            trv = "http" if tr == "h2" else tr
+            if trv not in TR_VALUES:
+                die("预置 %s 的传输 %r 不在内核传输白名单里" % (pid, tr))
+            params["transport"] = trv
+        if mux:
+            params["mux"] = (mux != "off")
+        if flow:
+            fv = "vision" if "vision" in flow else flow
+            if fv not in FLOW_VALUES:
+                die("预置 %s 的流控 %r 不在 flow 白名单里" % (pid, flow))
+            params["flow"] = fv
+        if cert:
+            if cert not in PRESET_CERT:
+                die("预置 %s 的证书档 %r 没有映射（内核新增了证书档?）" % (pid, cert))
+            params["cert"] = PRESET_CERT[cert]
+        if extra == "ech":
+            params["ech"] = True
+        item = {"id": pid, "label": label, "params": params, "note": desc, "tag": tag}
+        if params.get("cert") == "real":
+            item["requires"] = ["cert_file", "key_file"]
+        if extra and extra != "ech":
+            item["extra"] = extra
+        out.append(item)
+    if not out:
+        die("SB_PRESETS 里没有 %s 的预置行" % proto)
+    return out
+
+
+# ---------------- 字段表（顺序=渲染顺序=used_defaults 顺序） ----------------
+# default = create 的**非交互基线**（改动前 kctl.sh 里钉住的 SB_ARG_* 值）,
+# 不是第二份默认值表; null = 内核自己决定（自动挑端口/随机路径/域名池…）。
+FIELDS = []
+EXCLUDED = [
+    {"name": "frag_delay",
+     "reason": "只在前置 fragment=1 之后被 sb_arg FRAG_DELAY 读取的子旋钮, 无独立守卫"},
+    {"name": "mux_maxconn",
+     "reason": "只在 mux=1 之后被读的档位子参数, 无独立守卫/校验"},
+    {"name": "mux_minstr",
+     "reason": "只在 mux=1 之后被读的档位子参数, 无独立守卫/校验"},
+    {"name": "mux_maxstr",
+     "reason": "只在 mux=1 之后被读的档位子参数, 无独立守卫/校验"},
+]
+
+
+def fld(name, label, typ, default, group, help, **kw):
+    d = {"name": name, "label": label, "type": typ, "default": default,
+         "required": False, "group": group, "help": help}
+    d.update(kw)
+    FIELDS.append(d)
+
+
+fld("port", "监听端口", "port", None, "basic",
+    "留空=内核自挑一个空闲端口。写死时必须是本机未监听、也未被已有节点占用的端口，"
+    "否则 CONFLICT(4)。范围 1024-65535（1-1023 是特权端口，内核自己也会拒）。",
+    min=1024, max=65535)
+fld("server_name", "节点名前缀", "text", "SB", "basic",
+    "分享链接/节点名里的服务器标识（等价简写 --prefix）。只允许字母/数字/._-。"
+    "不落盘 share-state，不会改掉面板里已有的机器名。")
+fld("server_addr", "对外地址", "text", "auto", "basic",
+    "客户端产物里写哪个地址（等价简写 --server-addr）。auto=本机 IPv4、没有就查一次公网；"
+    "也可以直接给 IPv4/IPv6 字面量。")
+fld("access_mode", "接入方式", "enum", "direct", "basic",
+    "direct=监听对外地址；cdn=监听 0.0.0.0 供 Cloudflare 回源；cdn-nginx=监听 127.0.0.1 由 Nginx 转发。"
+    "只有 ws/grpc/http/httpupgrade + 真证书才真能走 CDN，否则内核回落 direct 并告警"
+    "（Reality 一律 direct：Cloudflare 在边缘就终止了 TLS）。",
+    values=ACCESS_VALUES)
+fld("cert", "证书模式", "enum", "reality", "security",
+    "reality=Reality（无证书，密钥对/short_id 自动生成）；self=现场自签（客户端需 insecure/pin）；"
+    "real=复用已有真证书（必须同时给 cert_file/key_file，且 CDN 只认真证书）。"
+    "注：交互菜单的默认是 self（2），非交互 create 的基线是 reality —— 这是既有行为，不是这里新加的默认。",
+    values=CERT_VALUES)
+fld("domain", "域名 / Reality 握手目标", "domain", None, "security",
+    "reality 时=握手目标站点（必须真实可解析，留空内核从域名池现取并回落 www.oracle.com 一类真实站点）；"
+    "self 时=自签 CN/SAN（留空随机域名）；real 时=覆盖从证书里解析出的 SNI。")
+fld("cert_file", "证书文件", "path", None, "cert",
+    "cert=real 时必填，必须指向已存在的 .crt/.pem（适配层先查文件存在，避免把内核错误变成 INTERNAL）。",
+    show_if={"cert": ["real"]}, required_if={"cert": ["real"]})
+fld("key_file", "私钥文件", "path", None, "cert",
+    "cert=real 时必填，与 cert_file 成对。",
+    show_if={"cert": ["real"]}, required_if={"cert": ["real"]})
+fld("transport", "传输", "enum", "tcp", "transport",
+    "tcp=裸 TCP（sing-box 里整个省略 transport 字段，不存在 \"tcp\" 类型）；"
+    "ws/grpc/http/httpupgrade=HTTP 类传输。Reality 只配 tcp 能连上（配 ws 内核只告警）。",
+    values=TR_VALUES)
+fld("tr_path", "传输路径", "path", None, "transport",
+    "ws/http/httpupgrade 的 path，必须以 / 开头。留空=内核随机生成 /<8 位 hex>。"
+    "httpupgrade 是精确匹配，path 里不能带 ?ed=（会 404）。",
+    show_if={"transport": ["ws", "http", "httpupgrade"]})
+fld("tr_svc", "gRPC service_name", "text", None, "transport",
+    "grpc 的 service_name。留空=内核随机生成 grpc<6 位 hex> —— 每个节点必须不同，"
+    "否则 CDN 片段里会出现重复 location，nginx 直接起不来。",
+    show_if={"transport": ["grpc"]})
+fld("tr_host", "Host 头", "text", None, "transport",
+    "HTTP 类传输的 Host（服务端用它做 Host 校验，客户端用它发 Host 头）。"
+    "留空=取证书域名（Reality 时就是握手域名）。",
+    show_if={"transport": ["ws", "grpc", "http", "httpupgrade"]})
+fld("listen_addr", "监听地址", "text", None, "advanced",
+    "服务端 bind 地址。留空=内核默认 \"%s\"（IPv4+IPv6 双栈）。"
+    "CDN 模式下实际值由 access_mode 决定，这里给了也会被覆盖。" % LISTEN_DEFAULT,
+    advanced=True)
+fld("flow", "流控 (XTLS Vision)", "enum", "vision", "advanced",
+    "vision=落盘 flow=%s（Reality 的正路）；none=不开（留给 multiplex）。"
+    "只在 cert=reality 且 transport=tcp 时真正生效，且与 mux 互斥（内核强制关 mux）。"
+    % FLOW_APPLIED,
+    values=FLOW_VALUES, advanced=True, show_if={"cert": ["reality"]})
+fld("mux", "多路复用 (multiplex)", "bool", False, "advanced",
+    "true=用内核默认档位（video: 2 连接/2 流起/单连接 16 流）开启。"
+    "与 flow=vision 互斥（内核自动关闭）。", advanced=True)
+fld("fragment", "TLS 分片 (fragment)", "bool", False, "advanced",
+    "true=切开 ClientHello 并插随机延时，抗按首包特征的 DPI。代价：每个 ClientHello 多 10~20ms，"
+    "少数中间设备对分片 TLS 有 bug。只影响客户端产物；Reality/ECH 节点不需要。", advanced=True)
+fld("ech", "ECH (加密 ClientHello)", "bool", False, "advanced",
+    "非交互路径内核当前只认关闭：传 true 会打印告警并按关闭处理"
+    "（ECH 需要按 CDN/直连两种模式生成密钥材料，只有交互菜单里有）。", advanced=True)
+fld("utls_fp", "uTLS 指纹", "enum", UTLS_DEFAULT, "advanced",
+    "客户端 ClientHello 指纹。白名单是内核逐个 sing-box check 实测通过的子集（%d 个）；"
+    "不在表里的值适配层直接拒 —— 内核自己会静默回落 %s，机器调用方拿不到错就发现不了。"
+    % (len(UTLS_VALUES), UTLS_DEFAULT),
+    values=UTLS_VALUES, advanced=True)
+fld("preset", "预置方案", "text", "none", "preset",
+    "非交互路径内核**一律忽略**此值（sb_ask_preset 有 SB_ARG_PRESET 守卫直接 return），"
+    "预置只用于前端把 presets[] 的 params 预填进表单；传什么都不会改变节点形态。", advanced=True)
+
+
+def schema_data(prs):
+    return {
+        "kernel": "sing-box",
+        "proto": proto,
+        "protocol_label": proto.upper(),
+        "fields": FIELDS,
+        "presets": prs,
+        "params_only_keys": ["proto"],
+        "generated": ["uuid"],
+        "excluded_args": EXCLUDED,
+        "meta": {
+            "schema": int(schema_v),
+            "kernel_version": kver,
+            "source": {
+                "params": "%s（sb_arg 守卫 + vless.sh ask_cert 的 SB_ARG_CERT 分支）" % rel(LIBP),
+                "protocol": rel(MODP),
+                "presets": "%s 的 SB_PRESETS（按 proto 过滤）" % rel(LIBP),
+            },
+            "defaults": "create 的非交互基线（改动前 kctl.sh 里钉住的 SB_ARG_* 值）；null = 内核自己决定",
+            "enums": "transport/utls 取 lib.sh 数组, cert/access_mode/flow 取各自 case 分支, 无手抄",
+        },
+    }
+
+
+if mode == "schema":
+    if proto not in PROTOS:
+        emit_error("UNSUPPORTED",
+                   "协议 %s 未实现自定义建站（内核参数层当前只有: %s）" % (proto, " ".join(PROTOS)),
+                   {"field": "proto", "protocols": PROTOS}, 3)
+    print(json.dumps(schema_data(build_presets()), ensure_ascii=False))
+    raise SystemExit(0)
+
+if mode == "parse":
+    if len(extras) < 3:
+        die("parse 模式需要 <proto> <params-json> <out-tsv>")
+    hint, raw, outfile = extras[0], extras[1], extras[2]
+    proto = hint.strip().lower() or proto
+    if proto not in PROTOS:
+        emit_error("UNSUPPORTED",
+                   "协议 %s 尚未支持非交互创建（已支持: %s）" % (proto, " ".join(PROTOS)),
+                   {"field": "proto", "protocols": PROTOS}, 3)
+    try:
+        obj = json.loads(raw)
+    except Exception as exc:
+        emit_error("INVALID_ARGUMENT", "--params 不是合法 JSON: %s" % exc, {"field": None}, 2)
+    if not isinstance(obj, dict):
+        emit_error("INVALID_ARGUMENT",
+                   "--params 必须是 JSON 对象（形如 {\"transport\":\"ws\",\"tr_path\":\"/pcc-x\"}）",
+                   {"field": None}, 2)
+
+    names = [f["name"] for f in FIELDS]
+    allowed = names + ["proto"]
+    unknown = [k for k in obj if k not in allowed]
+    if unknown:
+        emit_error("INVALID_ARGUMENT",
+                   "未知参数: %s（--params 只接受 schema 字段: %s）" % (", ".join(unknown), ", ".join(allowed)),
+                   {"field": unknown[0], "allowed": allowed}, 2)
+
+    by_name = {f["name"]: f for f in FIELDS}
+    out, errors = {}, []
+    for key, val in obj.items():
+        if key == "proto":
+            if not isinstance(val, str) or val.strip().lower() not in PROTOS:
+                emit_error("UNSUPPORTED",
+                           "协议 %s 尚未支持非交互创建（已支持: %s）" % (val, " ".join(PROTOS)),
+                           {"field": "proto", "protocols": PROTOS}, 3)
+            out["proto"] = val.strip().lower()
+            continue
+        spec = by_name[key]
+        typ = spec["type"]
+        # 空字符串/null = "没填"（留空由内核生成），不是非法输入
+        if val is None or (isinstance(val, str) and not val.strip()):
+            continue
+        if typ == "bool":
+            if isinstance(val, bool):
+                out[key] = "1" if val else "0"
+                continue
+            tok = str(val).strip().lower()
+            if tok in ("1", "on", "true", "yes"):
+                out[key] = "1"
+            elif tok in ("0", "off", "false", "no"):
+                out[key] = "0"
+            else:
+                errors.append((key, "布尔值只接受 true/false（或 1/0/on/off）"))
+        elif typ == "enum":
+            tok = str(val).strip().lower()
+            if tok in spec["values"]:
+                out[key] = tok
+            else:
+                errors.append((key, "取值必须是 %s 之一" % "|".join(spec["values"])))
+        elif typ in ("int", "port"):
+            tok = str(val).strip()
+            if not re.fullmatch(r"\d+", tok):
+                errors.append((key, "必须是整数"))
+            else:
+                num = int(tok)
+                lo, hi = spec.get("min", 1), spec.get("max", 65535)
+                if not (lo <= num <= hi):
+                    errors.append((key, "范围 %d-%d" % (lo, hi)))
+                else:
+                    out[key] = str(num)
+        else:
+            tok = str(val).strip()
+            if key == "tr_path":
+                if not tok.startswith("/"):
+                    errors.append((key, "path 必须以 / 开头（内核按精确路径匹配）"))
+                else:
+                    out[key] = tok
+            elif key in ("cert_file", "key_file"):
+                if not os.path.isfile(tok):
+                    errors.append((key, "文件不存在或不可读: %s" % tok))
+                else:
+                    out[key] = tok
+            elif key == "domain":
+                if not re.fullmatch(r"[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?", tok) or "." not in tok:
+                    errors.append((key, "域名不合法（字母/数字/./-，且必须含点）"))
+                else:
+                    out[key] = tok
+            elif key == "server_addr":
+                if tok != "auto" and not re.fullmatch(r"[0-9A-Fa-f:.]+", tok):
+                    errors.append((key, "只接受 auto / IPv4 / IPv6 字面量"))
+                else:
+                    out[key] = tok
+            elif key == "server_name":
+                if not re.fullmatch(r"[A-Za-z0-9._-]+", tok):
+                    errors.append((key, "只允许字母/数字/._-"))
+                else:
+                    out[key] = tok
+            elif key == "listen_addr":
+                if not re.fullmatch(r"[0-9A-Fa-f:.]+", tok):
+                    errors.append((key, "只接受 IPv4/IPv6 字面量（如 :: / 0.0.0.0 / 127.0.0.1）"))
+                else:
+                    out[key] = tok
+            else:
+                out[key] = tok
+    if errors:
+        emit_error("INVALID_ARGUMENT",
+                   "参数非法: %s（第一个出错字段: %s）" % ("; ".join("%s %s" % (k, m) for k, m in errors),
+                                                 errors[0][0]),
+                   {"field": errors[0][0],
+                    "errors": [{"field": k, "message": m} for k, m in errors]}, 2)
+    with open(outfile, "w", encoding="utf-8") as fh:
+        for key, val in out.items():
+            fh.write("%s\t%s\n" % (key, val))
+    raise SystemExit(0)
+
+die("未知模式: %s" % mode)
+PY
+}
+
+cmd_server_node_schema() {
+  local proto=""
+  while (( $# )); do
+    case "$1" in
+      --proto) _need_value --proto "$#" "${2:-}"; proto="${2,,}"; shift 2 ;;
+      --json)  shift ;;
+      *) _json_fail INVALID_ARGUMENT "未知参数: $1（用法: server node schema --proto <id> --json）" "null" 2 ;;
+    esac
+  done
+  [[ -n "$proto" ]] || _json_fail INVALID_ARGUMENT "缺少 --proto（可用: ${CREATE_PROTOS[*]}）" '{"field":"proto"}' 2
+  _node_conf_dir "$proto" >/dev/null || _json_fail UNSUPPORTED "未安装协议模块 $proto.sh / lib.sh" '{"field":"proto"}' 3
+  case " ${CREATE_PROTOS[*]} " in
+    *" $proto "*) ;;
+    *) _json_fail UNSUPPORTED "协议 $proto 未实现自定义建站（内核参数层当前只有: ${CREATE_PROTOS[*]}）" \
+         "{\"field\":\"proto\",\"protocols\":[\"${CREATE_PROTOS[0]}\"]}" 3 ;;
+  esac
+
+  local out errf rc=0; errf=$(mktemp)
+  out="$(_node_py schema "$proto" 2>"$errf")" || rc=$?
+  if (( rc != 0 )); then
+    local em; em="$(tail -1 "$errf" 2>/dev/null)"
+    rm -f "$errf"
+    _json_fail INTERNAL "字段表真源解析失败: ${em:-未知错误}" "null" 1
+  fi
+  rm -f "$errf"
+  [[ -n "$out" ]] || _json_fail INTERNAL "字段表为空（拒绝输出空表）" "null" 1
+  emit "$out" "ok"
+}
+
 # ------------------------------------------------------------------ server node create
 # 非交互建节点。这里只做四件事:
 #   1) 校验参数 (proto / port / domain / prefix / cert)
@@ -802,21 +1372,79 @@ _create_port_busy() {  # $1=port -> 0 表示已被本机监听或被已有节点
 
 cmd_server_node_create() {
   local proto="" port="" domain="" prefix="SB" cert="reality" flow="vision" saddr="auto"
+  local params_raw="" has_params=0 h_port=0 h_domain=0 h_prefix=0 h_cert=0 h_flow=0 h_saddr=0
   while (( $# )); do
     case "$1" in
       --proto)       _need_value --proto "$#" "${2:-}";       proto="${2,,}"; shift 2 ;;
-      --port)        _need_value --port "$#" "${2:-}";        port="$2";       shift 2 ;;
-      --domain)      _need_value --domain "$#" "${2:-}";      domain="$2";     shift 2 ;;
-      --prefix)      _need_value --prefix "$#" "${2:-}";      prefix="$2";     shift 2 ;;
-      --cert)        _need_value --cert "$#" "${2:-}";        cert="${2,,}";   shift 2 ;;
-      --flow)        _need_value --flow "$#" "${2:-}";        flow="${2,,}";   shift 2 ;;
-      --server-addr) _need_value --server-addr "$#" "${2:-}"; saddr="$2";      shift 2 ;;
+      --port)        _need_value --port "$#" "${2:-}";        port="$2";       h_port=1;  shift 2 ;;
+      --domain)      _need_value --domain "$#" "${2:-}";      domain="$2";     h_domain=1; shift 2 ;;
+      --prefix)      _need_value --prefix "$#" "${2:-}";      prefix="$2";     h_prefix=1; shift 2 ;;
+      --cert)        _need_value --cert "$#" "${2:-}";        cert="${2,,}";   h_cert=1;  shift 2 ;;
+      --flow)        _need_value --flow "$#" "${2:-}";        flow="${2,,}";   h_flow=1;  shift 2 ;;
+      --server-addr) _need_value --server-addr "$#" "${2:-}"; saddr="$2";      h_saddr=1; shift 2 ;;
+      --params)      _need_value --params "$#" "${2:-}";      params_raw="$2"; has_params=1; shift 2 ;;
       *) _json_fail INVALID_ARGUMENT "未知参数: $1" "null" 2 ;;
     esac
   done
 
+  # ---- 自定义参数 (--params): 解析成"字段 → 规范化值" ----
+  # 规则与契约 §4.2(B) 一致:
+  #   * 键必须是 schema 字段名（proto 例外: 它是选择器，等价 --proto），
+  #     未知键 → INVALID_ARGUMENT(2) 且 data.field 指名;
+  #   * 类型/枚举/范围在**调用内核之前**就校验（内核里若干非法值会静默回落
+  #     默认值，机器调用方拿不到错就等于假成功）;
+  #   * 简写旗标覆盖 params 的同名字段（后写者赢），覆盖了谁回执在
+  #     overridden_by_flags;
+  #   * 空字符串/null = 没填（留空由内核生成），不算非法。
+  local -A PV=()                       # 字段 → 规范化值
+  local -a overridden=()               # params 里被简写旗标覆盖掉的键
+  local _p_param=""
+  if (( has_params )); then
+    local _tsv _err rc=0 _c _m _d
+    _tsv=$(mktemp)
+    _err="$(_node_py parse "${proto:-${CREATE_PROTOS[0]}}" "$params_raw" "$_tsv" 2>/dev/null)" || rc=$?
+    if (( rc != 0 )); then
+      rm -f "$_tsv"
+      _c=""; _m=""; _d=""
+      IFS=$'\t' read -r _c _m _d <<<"$_err"
+      [[ -n "$_c" ]] || _json_fail INTERNAL "参数解析失败（内部）" "null" 1
+      _json_fail "$_c" "${_m:---params 解析失败}" "${_d:-null}" "$rc"
+    fi
+    local _k _v
+    while IFS=$'\t' read -r _k _v; do
+      [[ -n "$_k" ]] || continue
+      if [[ "$_k" == "proto" ]]; then _p_param="$_v"; continue; fi
+      PV["$_k"]="$_v"
+    done < "$_tsv"
+    rm -f "$_tsv"
+    # 只给 params.proto 也算给了 proto（--proto 与它同时给时旗标赢）
+    [[ -n "$proto" || -z "$_p_param" ]] || proto="$_p_param"
+  fi
+
+  # ---- 合并: 简写旗标 (后写者赢) > params > 内核/create 基线 ----
+  local -a _flagged=()
+  (( h_port ))   && _flagged+=(port)
+  (( h_domain )) && _flagged+=(domain)
+  (( h_prefix )) && _flagged+=(server_name)
+  (( h_cert ))   && _flagged+=(cert)
+  (( h_flow ))   && _flagged+=(flow)
+  (( h_saddr ))  && _flagged+=(server_addr)
+  local _k
+  for _k in ${_flagged[@]+"${_flagged[@]}"}; do
+    [[ -n "${PV[$_k]:-}" ]] && overridden+=("$_k")
+  done
+  (( h_port ))   && PV[port]="$port"
+  (( h_domain )) && PV[domain]="$domain"
+  (( h_prefix )) && PV[server_name]="$prefix"
+  (( h_cert ))   && PV[cert]="$cert"
+  (( h_flow ))   && PV[flow]="$flow"
+  (( h_saddr ))  && PV[server_addr]="$saddr"
+  port="${PV[port]:-}";     domain="${PV[domain]:-}"
+  prefix="${PV[server_name]:-SB}"
+  cert="${PV[cert]:-reality}"; flow="${PV[flow]:-vision}"; saddr="${PV[server_addr]:-auto}"
+
   # ---- 参数校验 (全部在动手之前) ----
-  [[ -n "$proto" ]] || _json_fail INVALID_ARGUMENT "缺少 --proto" "null" 2
+  [[ -n "$proto" ]] || _json_fail INVALID_ARGUMENT "缺少 --proto（或 --params 里的 proto）" "null" 2
   local ok_proto="false" p
   for p in "${CREATE_PROTOS[@]}"; do [[ "$p" == "$proto" ]] && ok_proto="true"; done
   if [[ "$ok_proto" != "true" ]]; then
@@ -840,7 +1468,24 @@ cmd_server_node_create() {
   fi
   [[ "$prefix" =~ ^[A-Za-z0-9._-]+$ ]] \
     || _json_fail INVALID_ARGUMENT "节点前缀只允许字母/数字/._-: $prefix" "null" 2
-  case "$cert" in reality|self) ;; *) _json_fail INVALID_ARGUMENT "--cert 只支持 reality|self: $cert" "null" 2 ;; esac
+  # 简写 --cert 仍只收 reality|self（既有契约不变）; cert=real 只能从 --params 走，
+  # 因为那要求同时给出 cert_file/key_file 两个路径。
+  if (( h_cert )); then
+    case "$cert" in reality|self) ;;
+      *) _json_fail INVALID_ARGUMENT "--cert 只支持 reality|self（real 请用 --params）: $cert" "null" 2 ;;
+    esac
+  fi
+  case "$cert" in reality|self|real) ;;
+    *) _json_fail INVALID_ARGUMENT "证书模式只支持 reality|self|real: $cert" '{"field":"cert"}' 2 ;;
+  esac
+  if [[ "$cert" == "real" ]]; then
+    [[ -n "${PV[cert_file]:-}" ]] \
+      || _json_fail INVALID_ARGUMENT "cert=real 需要 cert_file（复用已有真证书必须给证书与私钥路径）" \
+           '{"field":"cert_file","required_if":{"cert":["real"]}}' 2
+    [[ -n "${PV[key_file]:-}" ]] \
+      || _json_fail INVALID_ARGUMENT "cert=real 需要 key_file" \
+           '{"field":"key_file","required_if":{"cert":["real"]}}' 2
+  fi
   case "$flow" in vision|none) ;; *) _json_fail INVALID_ARGUMENT "--flow 只支持 vision|none: $flow" "null" 2 ;; esac
   if [[ "$saddr" != "auto" ]]; then
     [[ "$saddr" =~ ^[0-9A-Fa-f:.]+$ ]] || _json_fail INVALID_ARGUMENT "服务器地址不合法: $saddr" "null" 2
@@ -856,6 +1501,19 @@ cmd_server_node_create() {
   command -v jq >/dev/null 2>&1 || _json_fail INTERNAL "缺少 jq 依赖" "null" 1
   mkdir -p "$ROOT/out" "$ROOT/backup" 2>/dev/null
 
+  # ---- 字段最终值: 调用方值 > 内核/create 基线 ----
+  # 基线 = 改动前这里钉住的那些 SB_ARG_* 值，逐项相同（不是新默认值）；
+  # 基线为空的字段（port/domain/tr_path/tr_svc/tr_host/cert_file/key_file/
+  # listen_addr）**不发**环境变量，由内核自己决定。
+  local -A V=(
+    [cert]="reality" [transport]="tcp" [access_mode]="direct" [flow]="vision"
+    [mux]="0" [fragment]="0" [ech]="0" [utls_fp]="chrome" [preset]="none"
+    [server_addr]="auto" [server_name]="SB"
+  )
+  for _k in "${SB_NODE_FIELD_ORDER[@]}"; do
+    [[ -n "${PV[$_k]:-}" ]] && V["$_k"]="${PV[$_k]}"
+  done
+
   # ---- 调已有 add_config (SB_ARG_* 参数层) ----
   local log before after rc=0 newf tag port_out cfg
   log=$(mktemp); before=$(mktemp); after=$(mktemp)
@@ -864,13 +1522,14 @@ cmd_server_node_create() {
   local -a env_args=(
     "SB_ROOT=$ROOT" "SB_CONFIG_DIR=$ROOT/config" "SB_OUT_DIR=$ROOT/out"
     "SB_BACKUP_DIR=$ROOT/backup" "SB_BIN=$bin" "SB_SERVICE=sing-box"
-    "SB_ARG_CERT=$cert" "SB_ARG_TRANSPORT=tcp" "SB_ARG_ACCESS_MODE=direct"
-    "SB_ARG_FLOW=$flow" "SB_ARG_MUX=0" "SB_ARG_FRAGMENT=0" "SB_ARG_ECH=0"
-    "SB_ARG_UTLS_FP=chrome" "SB_ARG_PRESET=none" "SB_ARG_SERVER_ADDR=$saddr"
-    "SB_ARG_SERVER_NAME=$prefix" "SB_NO_NAME_PROMPT=1"
   )
-  [[ -n "$port" ]]   && env_args+=("SB_ARG_PORT=$port")
-  [[ -n "$domain" ]] && env_args+=("SB_ARG_DOMAIN=$domain")
+  # 字段 → SB_ARG_<NAME> 只差大小写（见文件上方字段表说明）。顺序固定成
+  # SB_NODE_FIELD_ORDER（= schema 的渲染顺序），自检脚本会断言两者一致。
+  for _k in "${SB_NODE_FIELD_ORDER[@]}"; do
+    local _fv="${V[$_k]:-}"
+    [[ -n "$_fv" ]] && env_args+=("SB_ARG_${_k^^}=$_fv")
+  done
+  env_args+=("SB_NO_NAME_PROMPT=1")
 
   local -a run=(bash "$module" add)
   command -v timeout >/dev/null 2>&1 && run=(timeout "$CREATE_TIMEOUT" "${run[@]}")
@@ -923,21 +1582,161 @@ cmd_server_node_create() {
     _json_fail INTERNAL "无法从新配置读取 tag/端口: $cfg" "null" 1
   fi
   rm -f "$log"
-  emit "$(python3 - "$proto" "$tag" "$port_out" "$cfg" <<'PY'
-import json, sys
-proto, tag, port, path = sys.argv[1:5]
-print(json.dumps({"kernel": "sing-box", "node": tag, "protocol": proto,
-                  "port": int(port), "config": path}, ensure_ascii=False))
+
+  # ---- 回执: used_defaults (哪些是你没填、我替你定的) + effective (实际生效值) ----
+  # used_defaults 只回字段名，不回值 —— uuid 这类凭据永远不出现在回执里。
+  local -a used=("uuid")
+  for _k in "${SB_NODE_FIELD_ORDER[@]}"; do
+    [[ -n "${PV[$_k]:-}" ]] && continue
+    case "$_k" in
+      cert_file|key_file) ;;                # cert=real 时是 required_if，不走默认
+      tr_path) [[ "${V[transport]}" == ws || "${V[transport]}" == http \
+                 || "${V[transport]}" == httpupgrade ]] && used+=("$_k") ;;
+      tr_svc)  [[ "${V[transport]}" == grpc ]] && used+=("$_k") ;;
+      tr_host) [[ "${V[transport]}" != tcp ]] && used+=("$_k") ;;
+      # flow 只在 Reality + 裸 TCP 时才会落盘, 否则写进 used_defaults 就是谎报
+      flow) [[ "${V[cert]}" == reality && "${V[transport]}" == tcp ]] && used+=("$_k") ;;
+      *) used+=("$_k") ;;
+    esac
+  done
+
+  local _eff _usedf _overf _givenf
+  _eff=$(mktemp); _usedf=$(mktemp); _overf=$(mktemp); _givenf=$(mktemp)
+  for _k in "${SB_NODE_FIELD_ORDER[@]}"; do
+    # effective 覆盖**全部**字段（空值 → null），调用方可以拿它跟 schema.fields 逐项对齐
+    printf '%s\t%s\n' "$_k" "${V[$_k]:-}" >>"$_eff"
+    [[ -n "${PV[$_k]:-}" ]] && printf '%s\n' "$_k" >>"$_givenf"
+  done
+  printf '%s\n' "${used[@]}" >"$_usedf"
+  printf '%s\n' ${overridden[@]+"${overridden[@]}"} >"$_overf"
+  local receipt; receipt="$(python3 - "$proto" "$tag" "$port_out" "$cfg" "$_eff" "$_usedf" "$_overf" "$_givenf" <<'PY'
+import json, os, sys
+proto, tag, port, cfg, efff, usedf, overf, givenf = sys.argv[1:9]
+
+
+def lines(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return [l.rstrip("\n") for l in fh if l.strip()]
+    except OSError:
+        return []
+
+
+# effective 覆盖全部字段: 空值 → null（"内核没写这个东西"本身就是要告诉调用方的信息）
+eff = {}
+for line in lines(efff):
+    key, _, val = line.partition("\t")
+    eff[key] = val if val != "" else None
+for key in ("mux", "fragment", "ech"):
+    if key in eff:
+        eff[key] = None if eff[key] is None else (eff[key] == "1")
+if eff.get("port") is not None:
+    eff["port"] = int(eff["port"])
+given = set(lines(givenf))
+
+# ---- 从落盘产物读回"实际生效值"（不回声请求值）----
+req = dict(eff)
+try:
+    doc = json.load(open(cfg, encoding="utf-8"))
+    ib = (doc.get("inbounds") or [{}])[0]
+    tr = ib.get("transport") or {}
+    tls = ib.get("tls") or {}
+    users = ib.get("users") or [{}]
+    if ib.get("listen_port"):
+        eff["port"] = int(ib["listen_port"])
+    if ib.get("listen"):
+        eff["listen_addr"] = ib["listen"]
+    eff["transport"] = tr.get("type") or "tcp"
+    if tr.get("path"):
+        eff["tr_path"] = tr["path"]
+    if tr.get("service_name"):
+        eff["tr_svc"] = tr["service_name"]
+    host = tr.get("host")
+    if isinstance(host, list) and host:
+        eff["tr_host"] = host[0]
+    elif isinstance(host, str) and host:
+        eff["tr_host"] = host
+    if tls.get("server_name"):
+        eff["domain"] = tls["server_name"]
+    eff["flow"] = (users[0].get("flow") if users else None) or None
+    if tls.get("certificate_path"):
+        eff["cert_file"] = tls["certificate_path"]
+    eff["mux"] = bool((ib.get("multiplex") or {}).get("enabled"))
+    if (tls.get("reality") or {}).get("enabled"):
+        eff["cert"] = "reality"
+    # 接入方式只能"反推": 直连也可能监听 0.0.0.0, 所以只在请求过 CDN 时校正
+    if eff.get("access_mode") in ("cdn", "cdn-nginx"):
+        listen = str(eff.get("listen_addr") or "")
+        if listen.startswith("127."):
+            eff["access_mode"] = "cdn-nginx"
+        elif listen.startswith("0.0.0.0"):
+            eff["access_mode"] = "cdn"
+        else:
+            eff["access_mode"] = "direct"
+    # utls/fragment/ech 只在客户端产物里
+    prod = os.path.join(os.path.dirname(os.path.dirname(cfg)), "out", "sb_client-%s.json" % tag)
+    try:
+        po = json.load(open(prod, encoding="utf-8"))["outbounds"][0]
+        ptls = po.get("tls") or {}
+        if po.get("server"):
+            eff["server_addr"] = po["server"]     # auto 解析出的真实地址只能从这里读到
+        if (ptls.get("utls") or {}).get("fingerprint"):
+            eff["utls_fp"] = ptls["utls"]["fingerprint"]
+        eff["fragment"] = bool(ptls.get("fragment"))
+        ech = ptls.get("ech")
+        eff["ech"] = bool(ech.get("enabled")) if isinstance(ech, dict) else bool(ech)
+    except Exception:
+        pass
+except Exception:
+    pass
+
+# ---- warnings: 请求值没落到产物上的那几项必须明说（不许静默降级）----
+# warnings: 只在**调用方明确要求过**的字段上比对"请求值 vs 落盘值"。
+# 基线默认值不产生告警 —— 否则每个节点都会挂着一条与用户无关的噪音。
+warn = []
+if "preset" in given and req.get("preset") not in (None, "none"):
+    warn.append("preset=%s 被内核忽略: 非交互路径 sb_ask_preset 直接 return, 预置只用于前端预填"
+                % req.get("preset"))
+if "ech" in given and req.get("ech") is True and eff.get("ech") is not True:
+    warn.append("ech=true 未生效: 内核非交互路径当前只实现关闭 (需要 ECH 密钥材料)")
+if "access_mode" in given and req.get("access_mode") in ("cdn", "cdn-nginx") \
+        and eff.get("access_mode") != req.get("access_mode"):
+    warn.append("access_mode=%s 未生效: 该传输/证书走不了 CDN, 内核回落 %s"
+                % (req.get("access_mode"), eff.get("access_mode")))
+if "mux" in given and req.get("mux") is True and eff.get("mux") is not True:
+    warn.append("mux=true 未生效: 与 flow=vision 互斥, 内核自动关闭 multiplex")
+if "flow" in given and req.get("flow") == "vision" and not eff.get("flow"):
+    warn.append("flow=vision 未落盘: 只有 cert=reality 且 transport=tcp 才有 XTLS Vision")
+if "transport" in given and req.get("transport") not in (None, "tcp") \
+        and req.get("cert") == "reality":
+    warn.append("Reality + %s: 内核只告警, 但 Reality 要裸 TCP (transport=tcp) 才连得上"
+                % req.get("transport"))
+if "tr_path" in given and req.get("tr_path") and eff.get("transport") == "tcp":
+    warn.append("tr_path 已忽略: transport=tcp 时 sing-box 没有 transport 字段")
+
+data = {"kernel": "sing-box", "node": tag, "protocol": proto,
+        "port": eff.get("port") or int(port), "config": cfg,
+        "used_defaults": lines(usedf), "effective": eff}
+over = lines(overf)
+if over:
+    data["overridden_by_flags"] = over
+if warn:
+    data["warnings"] = warn
+print(json.dumps(data, ensure_ascii=False))
 PY
-)" "created"
+)"
+  rm -f "$_eff" "$_usedf" "$_overf" "$_givenf"
+  [[ -n "$receipt" ]] || _json_fail INTERNAL "回执生成失败（内部）" "null" 1
+  emit "$receipt" "created"
 }
 
 cmd_server_node() {
   local sub="${1:-}"; shift || true
   case "$sub" in
+    schema) cmd_server_node_schema "$@" ;;
     create) cmd_server_node_create "$@" ;;
     export) cmd_server_node_export "$@" ;;
-    "")     _json_fail INVALID_ARGUMENT "缺少 node 子命令 (create|export)" "null" 2 ;;
+    "")     _json_fail INVALID_ARGUMENT "缺少 node 子命令 (schema|create|export)" "null" 2 ;;
     *)      _json_fail UNSUPPORTED "server node $sub 未实现" "null" 3 ;;
   esac
 }
