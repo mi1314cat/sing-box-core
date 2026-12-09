@@ -162,7 +162,7 @@ def load_config(confdir, with_tun=False):
         #   network: updated default interface wlan0, index 12, type wifi
         #     -> auto_detect_interface + override_android_vpn 生效, 网卡识别正确
         #   outbound/hysteria2[rn-hysteria201-TLS]: outbound connection to
-        #     111.13.40.28:5222
+        #     198.51.100.10:5222
         #     -> 普通出站完全正常
         #   dns: exchange app.market.xiaomi.com. IN A
         #     <--- 之后没有任何日志
