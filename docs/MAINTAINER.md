@@ -162,10 +162,38 @@ bash tools/check_share_links.sh          # /tmp 沙箱动态生成 + 产物扫�
    给 `1` 会 `print_warn "SB_ARG_ECH=1 暂未在非交互路径实现 … 本次按关闭处理"` 然后**按关闭生成**。
    原因：ECH 需要两套密钥材料（按 `ACCESS_MODE` 分 direct/cdn 两种走法），目前只有交互菜单能备齐。
    所以：能力表里不要承诺 ECH；要真正支持，得先把"密钥材料从哪来"参数化（`SB_ARG_ECH_*`），再改这里。
-4. **`install.sh` 里有未定义的 `$ARROW`（第 616 行）。** 只在"首次装服务端 + 有 systemd +
-   有 `conf/share_client.py`"这条路上命中，`set -u` 会直接中断安装，留下半装状态
-   （PCC 侧记为 `core.repair_install` 的成因）。改分享相关代码时顺手把它换成一个普通前缀。
-5. **`batch.sh` 永远 `exit 0`。** 成功与否必须看 `sing-box.sh check` 或落盘产物，
+4. **`install.sh` 的 `$ARROW`（已修，见下条教训）。** 原为分享那一行的装饰箭头，`ARROW='→'`
+   定义在头部；`4dc865c` 重排头部时把定义删了、第 616 行的用法留着，于是"首次装服务端 +
+   有 systemd + 有 `conf/share_client.py`"这条路在 `set -u` 下停在
+   `line 616: ARROW: unbound variable`，留下半装状态（PCC 侧记为 `core.repair_install` 的成因）。
+   现改为字面量 `printf '  → 公共分享服务: '`：**单个纯装饰前缀不要引入变量**，
+   它的唯一收益是"换个符号"，代价却能让整次安装失败。
+5. **`shellcheck` 查不出这类问题（重要）。** 它对**全大写**名字默认按"外部环境变量"处理，
+   不报 SC2154：`set -u` + `echo "$FOO_BAR"` 静默通过，写成 `"$foo_bar"` 才会报。
+   所以别指望 `shellcheck -S warning` 兜住未定义变量，交叉核对要另做（列出引用 → 与赋值定义求差集）：
+   ```bash
+   bash --version >/dev/null # 语法闸: bash -n install.sh（查不出未定义变量）
+   grep -nE '\$\{?[A-Z_]+' install.sh   # 人工过一遍大写引用，逐个确认有赋值
+   ```
+   本仓库实测差集只有两处：`ARROW`（已修）与 `MAINPID` —— 后者是 systemd 单元 heredoc 里的
+   `\$MAINPID`，由 systemd 展开，**不是** bug。
+   另外 `install.sh:660` 的 `close_port 9292` 是**未定义函数**（脚本只定义了 `open_port`），
+   又因为紧跟着 `>/dev/null 2>&1` 而静默失败 —— 旧单元清理时端口并不会被关掉；
+   修它要另写关端口逻辑，目前只记录、未改。
+6. **`VERSION` 只哈希 `src/`，`kctl.sh` 不在里面**（与 §5 的"kctl 版本陷阱"同一件事）。
+   影响面：读 `VERSION` 的只有四处 —— `install.sh` 的 `fetch_soft`（相同就 `return 10`，
+   一个文件都不下）、`rsync_files`（**最后**写、原子 rename、回读校验，代表"这批文件已完整落地"）、
+   回滚（备份/还原它）、`status_block` 与 `kctl.sh:163` 的 `project_version`（PCC 只做显示，
+   截 80 字符，不拿它做更新判据）。
+   因此把 `kctl.sh` 直接并入哈希**不能只改 `tools/gen_version.sh`**：`rsync_files` 里
+   `kctl_sync "$SRV_ROOT" || true` 是 best-effort（落地失败只 warn），并入哈希就会造出
+   "版本说已最新、kctl 还是旧的、且到下次 `src/` 变更前永不重试"的静默假成功 ——
+   正是 V-78/V-79 修掉的那类 bug。要改就成对改：要么哈希里带 `kctl.sh` + 让 kctl 落地失败也回滚，
+   要么 `VERSION` 写两行（第 1 行仍是 src 哈希，`kctl.sh`/PCC 的 `head -1` 显示不受影响；
+   第 2 行放 kctl 哈希供 `install.sh` 按行比较），后者不动落地承诺、能自愈重试，
+   代价是 `install.sh` 里三处整文件 `tr -d '[:space:]'` 比较改为按行比较。
+   **在没人跑过这两条回归之前，别只改 `gen_version.sh`。**
+7. **`batch.sh` 永远 `exit 0`。** 成功与否必须看 `sing-box.sh check` 或落盘产物，
    别用退出码判断批量生成结果。
-6. **`uninstall.sh --force` 只赋值不读**（`--wipe` 根本没实现）。四问仍要喂答案，
+8. **`uninstall.sh --force` 只赋值不读**（`--wipe` 根本没实现）。四问仍要喂答案，
    自动化卸载请按 PCC 的既有代填序列走。

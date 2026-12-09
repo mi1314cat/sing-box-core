@@ -613,7 +613,11 @@ EOF
         #
         #   失败**不能**让安装失败: 分享不是内核的核心功能。
         if [[ -f "$SRV_ROOT/conf/share_client.py" ]]; then
-            printf '  %s 公共分享服务: ' "$ARROW"
+            # 前缀必须是**字面量**, 不能是变量: 脚本第 9 行是 set -u, 而这条路上
+            # 一个未定义的装饰符号会让整次安装以 `ARROW: unbound variable` 中断,
+            # 留下半装状态。历史上就是这么踩的 (4dc865c 删掉了头部的 ARROW='→'
+            # 定义, 这一行却留着) —— 纯装饰前缀不值得拥有让安装失败的能力。
+            printf '  → 公共分享服务: '
             _pss_port=$(SHARE_PROVIDER=sing-box python3 "$SRV_ROOT/conf/share_client.py" ensure 2>/dev/null)
             if [[ -n "$_pss_port" ]]; then
                 ok "已就绪 (端口 $_pss_port)"
