@@ -51,6 +51,30 @@ print_title() {
 # ---- 输入工具 ----
 clean_input() { echo "$1" | tr -d '\000-\037' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'; }
 
+# ---- 非交互参数层 (SB_ARG_*) ----
+# 给 kctl.sh server node create 这类"无人值守建节点"用: 调用方不喂应答串,
+# 而是把每个问题的答案放进环境变量 SB_ARG_<名字>。共享 ask 函数在**提问之前**
+# 先查一次, 有值就直接当作用户答案 (不打印菜单、不读 stdin), 没值就走原路径
+# —— 交互菜单的行为逐字不变, SB_BATCH 对 read 的覆盖也完全不动。
+#
+# 为什么不用应答串回放: 菜单顺序会随预置方案/传输/证书分支变化, 回放会让后面
+# 的答案整体错位 (batch.sh 注释里记着这次事故)。命名变量与提问一一对应, 错位
+# 不可能发生。
+sb_arg() { # sb_arg <NAME> -> stdout: SB_ARG_<NAME> 的值; 未设置或为空 return 1
+    local __sb_v="SB_ARG_$1"
+    [[ -n "${!__sb_v-}" ]] || return 1
+    printf '%s' "${!__sb_v}"
+}
+
+sb_arg_any() { # sb_arg_any <NAME> <v1> [v2...] -> 已设置且等于其中之一
+    local __sb_v
+    __sb_v=$(sb_arg "$1") || return 1
+    shift
+    local __sb_x
+    for __sb_x in "$@"; do [[ "$__sb_v" == "$__sb_x" ]] && return 0; done
+    return 1
+}
+
 safe_read() { # safe_read <prompt> <default> -> stdout
     local input
     if [[ -n "${SB_BATCH:-}" ]]; then
@@ -109,6 +133,14 @@ batch_next_port() { # 从 SB_BATCH_PORT_START-END 内顺序取未占用端口(�
 
 safe_read_port() { # 默认值 = 随机空闲端口
     local default="${1:-}" input port
+    # 非交互 (SB_ARG_PORT): 直接采用调用方给的端口, 不打印提示、不读 stdin。
+    # 范围/占用由 kctl.sh 事先校验; 这里再兜一层, 非法值直接失败而不是落盘。
+    if port=$(sb_arg PORT); then
+        if ! [[ "$port" =~ ^[0-9]+$ ]] || (( 10#$port < 1 || 10#$port > 65535 )); then
+            print_error "SB_ARG_PORT 非法: $port"; return 1
+        fi
+        echo "$port"; return 0
+    fi
     if [[ -n "${SB_BATCH:-}" ]]; then
         batch_next_port; return
     fi
@@ -294,6 +326,8 @@ export SB_LISTEN_DEFAULT
 # 里写哪个地址 (ask_server_addr), 那边保留菜单。
 ask_listen_addr() {
     local d
+    # 非交互 (SB_ARG_LISTEN_ADDR): 直接指定服务端 bind 地址
+    if d=$(sb_arg LISTEN_ADDR); then printf '%s' "$d"; return 0; fi
     # 批量入口 (batch.sh) 仍然可以整体指定, 方便一行生成全套
     if [[ -n "${SB_BATCH:-}" ]]; then
         d="${SB_LISTEN_ADDR:-$SB_LISTEN_DEFAULT}"
@@ -416,6 +450,19 @@ sb_quic_expand_inbounds() { # <json> <请求的 listen> <tag> [首选地址] -> 
 # 后续生成聚合/分享链接时保持一致, 不会出现单节点写 IPv4、聚合写 IPv6 的情况。
 ask_server_addr() {
     local a4 a6
+    # 非交互 (SB_ARG_SERVER_ADDR): 客户端配置里写这个地址, 不打印菜单。
+    # 值 auto = 与菜单"回车"的默认分支同一口径 (IPv4 优先, 没有就查一次公网);
+    # 也可以直接给 IPv4/IPv6 字面量。
+    if sb_arg SERVER_ADDR >/dev/null; then
+        local _sa; _sa=$(sb_arg SERVER_ADDR)
+        if [[ "$_sa" == "auto" ]]; then
+            sb_addr_family_set v4
+            _sa=$(sb_addr4); [[ -n "$_sa" ]] || _sa=$(default_server_ip)
+        fi
+        [[ -n "$_sa" ]] || { print_error "无法确定对外地址 (可用 SB_ARG_SERVER_ADDR 指定)"; return 1; }
+        [[ "$_sa" == *:* ]] && sb_addr_family_set v6 || sb_addr_family_set v4
+        printf '%s' "$_sa"; return 0
+    fi
     a4=$(sb_addr4); a6=$(sb_addr6)
     echo >&2
     echo -e "${CYAN}  服务器对外地址 —— 客户端配置里写哪个地址${RESET}" >&2
@@ -524,6 +571,12 @@ _sb_hostname() {
 # 结果写进 SB_SERVER_NAME, 同时落盘到 share-state/ 供后续 add 复用 ——
 # 用户只该被问一次, 不是每加一个节点问一遍。
 sb_ask_server_name() {
+    # 非交互 (SB_ARG_SERVER_NAME): 直接用调用方给的前缀, 不提问。
+    # 只设进程内的 SB_SERVER_NAME, **不**落盘 share-state —— 无人值守创建
+    # 不该改掉面板里用户自己起的机器名。
+    if [[ -n "${SB_ARG_SERVER_NAME:-}" ]]; then
+        SB_SERVER_NAME="$SB_ARG_SERVER_NAME"; export SB_SERVER_NAME; return 0
+    fi
     # 已经明确给过 (环境变量 / 父进程) 就不问。
     if [[ -n "${SB_SERVER_NAME:-}" ]]; then export SB_SERVER_NAME; return 0; fi
     # 每次都问, 默认值 = 国旗 + hostname。
@@ -876,7 +929,10 @@ sb_ask_transport() {
     # 批量模式必须走显式环境变量而不是应答串: safe_read 在 SB_BATCH 下
     # 返回默认值且**不消费答案队列**, 用应答串定位会让后面所有提问整体错位
     # (历史上 4 被当成"传输方式", Reality 变体退化成 plain)。
-    if [[ -n "${SB_BATCH:-}" ]]; then
+    # 非交互 (SB_ARG_TRANSPORT): 按名字直接定, 菜单一行都不打。
+    if t=$(sb_arg TRANSPORT); then
+        :
+    elif [[ -n "${SB_BATCH:-}" ]]; then
         t="${SB_BATCH_TRANSPORT:-ws}"
     else
         echo "  传输方式:" >&2
@@ -931,22 +987,32 @@ sb_ask_transport() {
             # cdn.sh 生成的片段会出现多个同路径 location, nginx 直接
             # "duplicate location" 起不来 —— 一个节点的默认值能连带搞垮
             # 整份站点配置。
-            TR_SVC=$(safe_read "gRPC service_name" "grpc$(openssl rand -hex 3)")
+            if ! TR_SVC=$(sb_arg TR_SVC); then
+                TR_SVC=$(safe_read "gRPC service_name" "grpc$(openssl rand -hex 3)")
+            fi
             ;;
         http)
             TR_TYPE="http"
-            TR_PATH=$(safe_read "HTTP 路径 (以 / 开头)" "/$(openssl rand -hex 4)")
+            if ! TR_PATH=$(sb_arg TR_PATH); then
+                TR_PATH=$(safe_read "HTTP 路径 (以 / 开头)" "/$(openssl rand -hex 4)")
+            fi
             ;;
         httpupgrade)
             TR_TYPE="httpupgrade"
             # sing-box 的 httpupgrade **不支持 early data**, 带 ?ed= 会 404
-            TR_PATH=$(safe_read "HTTPUpgrade 路径 (以 / 开头)" "/$(openssl rand -hex 4)")
+            if ! TR_PATH=$(sb_arg TR_PATH); then
+                TR_PATH=$(safe_read "HTTPUpgrade 路径 (以 / 开头)" "/$(openssl rand -hex 4)")
+            fi
             ;;
         *)
             TR_TYPE="ws"
-            TR_PATH=$(safe_read "WS 路径 (以 / 开头)" "/$(openssl rand -hex 4)")
+            if ! TR_PATH=$(sb_arg TR_PATH); then
+                TR_PATH=$(safe_read "WS 路径 (以 / 开头)" "/$(openssl rand -hex 4)")
+            fi
             ;;
     esac
+    # http 传输的 Host 也可以由调用方指定 (非交互), 否则留给协议脚本按证书域名补
+    if _th=$(sb_arg TR_HOST); then TR_HOST="$_th"; fi
     return 0
 }
 
@@ -1031,6 +1097,15 @@ SB_FRAG_DELAY_DEFAULT=10
 
 sb_ask_fragment() { # <tls_mode> -> SB_FRAGMENT / SB_FRAG_DELAY
     SB_FRAGMENT=""; SB_FRAG_DELAY=0
+    # 非交互 (SB_ARG_FRAGMENT): 0/off 关闭 (默认), 1/on 按 SB_ARG_FRAG_DELAY 开
+    if sb_arg FRAGMENT >/dev/null; then
+        sb_arg_any FRAGMENT 0 off false no "" || {
+            SB_FRAGMENT="true"
+            SB_FRAG_DELAY=$(sb_arg FRAG_DELAY || echo "$SB_FRAG_DELAY_DEFAULT")
+            [[ "$SB_FRAG_DELAY" =~ ^[0-9]+$ ]] || SB_FRAG_DELAY=$SB_FRAG_DELAY_DEFAULT
+        }
+        return 0
+    fi
     [[ -n "${SB_BATCH:-}" ]] && return 0
     # reality 节点自己就是"伪装", 再套 fragment 没必要
     [[ "${1:-}" == "reality" ]] && return 0
@@ -1245,6 +1320,15 @@ sb_ask_ech() { # <域名> <ACCESS_MODE>
     # 不开启也要留下域名, 否则客户端片段会拼出一个空的 query_server_name
     SB_ECH_DOMAIN="$domain"
     sb_ech_supported "$mode" || return 0
+    # 非交互 (SB_ARG_ECH): 只支持 0/off (默认关闭)。1/on 需要按 COPY 的两种模式
+    # 分别生成密钥材料, 非交互路径暂不提供 —— 明确告知而不是静默降级。
+    if sb_arg ECH >/dev/null; then
+        if sb_arg_any ECH 0 off false no ""; then
+            return 0
+        fi
+        print_warn "SB_ARG_ECH=1 暂未在非交互路径实现 (需要的密钥材料请走交互菜单), 本次按关闭处理"
+        return 0
+    fi
     if [[ -n "${SB_BATCH:-}" ]]; then
         [[ "${SB_BATCH_ECH:-0}" == "1" ]] || return 0
         if [[ "$mode" == "direct" ]]; then
@@ -1618,6 +1702,15 @@ sb_ask_flow() { # <CERT_MODE> <TR_TYPE>  -> stdout: flow 取值 (空=不用)
     [[ "$mode" == "reality" ]] || return 0
     # 有传输层直接跳过, 不给用户选一个注定连不上的组合
     sb_flow_conflict "$tr" && return 0
+    # 非交互 (SB_ARG_FLOW): vision/1/on = 开; none/0/off = 不开; 其它值原样采用
+    if f=$(sb_arg FLOW); then
+        case "$f" in
+            none|off|0|false|no|"") return 0 ;;
+            vision|1|on|true|yes)  FLOW="$SB_FLOW_DEFAULT" ;;
+            *)                     FLOW="$f" ;;
+        esac
+        return 0
+    fi
     if [[ -n "${SB_BATCH:-}" ]]; then
         FLOW="${SB_BATCH_FLOW:-$SB_FLOW_DEFAULT}"
         return 0
@@ -1768,6 +1861,9 @@ sb_ask_preset() { # <协议> [菜单标题]
     # 每个节点都要从干净的状态起算, 否则批量或连开时会把上一个节点的选择
     # 带过来 (SB_ECH_ON / SB_TAG_FORM 都是全局变量)
     SB_ECH_ON=0; SB_ECH_MODE=""; SB_TAG_FORM=""; SB_TAG_EXTRA=""
+    # 非交互 (SB_ARG_PRESET): 非交互不需要预置方案菜单 —— 每个字段都由
+    # SB_ARG_* 显式给, 预置再插一手只会互相打架。值不做解释, 一律跳过。
+    if sb_arg PRESET >/dev/null; then return 0; fi
     if [[ -n "${SB_BATCH:-}" ]]; then return 0; fi
     local n; n=$(sb_preset_count "$proto")
     (( n == 0 )) && return 0
@@ -1917,6 +2013,22 @@ sb_ask_multiplex() { # <协议> <server|client>
 
     SB_MUX_ON=0; SB_MUX_PROTO=""; SB_MUX_MAXCONN=0; SB_MUX_MINSTR=0; SB_MUX_MAXSTR=0
     SB_MUX_PAD=0; SB_MUX_BRUTAL=0; SB_MUX_UP=0; SB_MUX_DOWN=0
+
+    # 非交互 (SB_ARG_MUX): 0/off 关闭 (默认), 1/on 用默认档位开启。
+    # 放在 flow 互斥判断之后 —— 已经选了 vision 时仍然保持"自动关闭"的原语义。
+    if sb_arg MUX >/dev/null; then
+        if sb_arg_any MUX 0 off false no ""; then
+            return 0
+        fi
+        SB_MUX_ON=1
+        local _mc _mn _ms
+        read -r _mc _mn _ms <<< "$(sb_mux_tier_get "$SB_MUX_TIER_DEFAULT")"
+        SB_MUX_PROTO="$SB_MUX_TIER_PROTO"
+        SB_MUX_MAXCONN="${SB_ARG_MUX_MAXCONN:-$_mc}"
+        SB_MUX_MINSTR="${SB_ARG_MUX_MINSTR:-$_mn}"
+        SB_MUX_MAXSTR="${SB_ARG_MUX_MAXSTR:-$_ms}"
+        return 0
+    fi
 
     if [[ -n "${SB_BATCH:-}" ]]; then
         # 批量可显式指定, 默认关闭
@@ -2108,6 +2220,23 @@ ask_access_mode() {
     # 内联判定传输是否支持 CDN, 不依赖 cdn.sh 是否被加载
     # (protocol 脚本不一定加载了 cdn.sh, 调不到就等于"不支持" -> CDN 选项被藏)
     sb_transport_is_http "$ttype" && [[ "$trusted" == "yes" ]] && can_cdn="yes"
+
+    # 非交互 (SB_ARG_ACCESS_MODE): 明确给值就用它; 若该传输/证书其实不支持
+    # CDN, 回落 direct 并说明 —— 不静默产出一个永远 502 的 CDN 节点。
+    if sb_arg ACCESS_MODE >/dev/null; then
+        local _am; _am=$(sb_arg ACCESS_MODE)
+        case "$_am" in
+            direct) ;;
+            cdn|cdn-nginx)
+                if [[ "$can_cdn" != "yes" ]]; then
+                    print_warn "SB_ARG_ACCESS_MODE=$_am 但当前传输/证书不支持 CDN, 已回落 direct"
+                    _am="direct"
+                fi ;;
+            *) print_error "SB_ARG_ACCESS_MODE 非法: $_am (direct|cdn|cdn-nginx)"; _am="direct" ;;
+        esac
+        ACCESS_MODE="$_am"
+        return 0
+    fi
 
     if [[ "$can_cdn" != "yes" ]]; then
         echo "  接入方式:" >&2
@@ -3060,6 +3189,16 @@ SB_DEFAULT_UTLS_FP="chrome"
 
 ask_utls_fingerprint() { # 输出 uTLS 指纹; 默认 chrome, 非法输入回落 chrome
     local c
+    # 非交互 (SB_ARG_UTLS_FP): 只接受内核白名单里的名字, 其余回落 chrome
+    if c=$(sb_arg UTLS_FP); then
+        c="${c,,}"
+        local v
+        for v in "${SB_UTLS_FINGERPRINTS[@]}"; do
+            [[ "$c" == "$v" ]] && { echo "$v"; return; }
+        done
+        print_warn "SB_ARG_UTLS_FP='$c' 不在内核支持列表, 回落 $SB_DEFAULT_UTLS_FP" >&2
+        echo "$SB_DEFAULT_UTLS_FP"; return
+    fi
     if [[ -n "${SB_BATCH:-}" ]]; then
         echo "$SB_DEFAULT_UTLS_FP"; return
     fi

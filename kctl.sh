@@ -15,6 +15,9 @@
 #   kctl.sh client remove --source-id <ID> [--json]
 #   kctl.sh client check|apply [--json]
 #   kctl.sh server nodes [--json]
+#   kctl.sh server node create --proto <id> --port <N> [--domain D] [--json]
+#                                 [--cert reality|self] [--prefix P] [--flow vision|none]
+#                                 [--server-addr <ADDR|auto>]
 #   kctl.sh service status|start|stop|restart [--json]
 #
 # 退出码：0 OK / 2 参数 / 3 不支持 / 4 不存在 / 5 冲突 / 6 权限 / 7 缺依赖 / 8 超时 / 1 内部
@@ -171,10 +174,21 @@ cmd_capabilities() {
   local imp="false" list="false" rem="false" srv="false"
   if [[ -f "$CLIENT_SH" ]]; then imp="true"; list="true"; rem="true"; fi
   if [[ -f "$SERVER_SH" ]]; then srv="true"; fi
-  emit "$(python3 - "$role" "$imp" "$list" "$rem" "$srv" "$SCHEMA" "$CLIENT_ROOT_DIR" <<'PY'
+  # server.node.create 的运行时支持度: 内核二进制 + 协议模块都要在 (缺一个就
+  # 只能报 supported=false, 否则调用方会拿到一个必然失败的命令)
+  local cr="false" crr="未安装服务端组件" crp="[]" _bin _mod
+  if [[ "$srv" == "true" ]]; then
+    crr="未安装 sing-box 内核或协议模块"
+    _bin="$(bin_path)" || _bin="$ROOT/sing-box"
+    _mod="$ROOT/conf/vless.sh"; [[ -f "$_mod" ]] || _mod="$ROOT/src/conf/vless.sh"
+    if [[ -x "$_bin" && -f "$_mod" ]]; then cr="true"; crr=""; crp='["vless"]'; fi
+  fi
+  emit "$(python3 - "$role" "$imp" "$list" "$rem" "$srv" "$SCHEMA" "$CLIENT_ROOT_DIR" \
+            "$cr" "$crr" "$crp" <<'PY'
 import json, sys
-role, imp, lst, rem, srv, schema, croot = sys.argv[1:8]
+role, imp, lst, rem, srv, schema, croot, cr, crr, crp = sys.argv[1:11]
 b = (lambda s: s == "true")
+crp = json.loads(crp) if crp else []
 print(json.dumps({
   "schema": int(schema),
   "role": role,
@@ -216,8 +230,13 @@ print(json.dumps({
                            "reason": None if b(rem) else "未安装客户端组件"},
     "server.nodes":       {"supported": b(srv), "since": 1 if b(srv) else None,
                            "reason": None if b(srv) else "未安装服务端组件"},
-    "server.node.create": {"supported": False,
-                           "reason": "协议模块为交互式菜单，需上游增加 add --json 参数"},
+    # 非交互建节点: supported 取决于"服务端组件 + 内核二进制 + 协议模块"是否齐备,
+    # 不再是无条件 False。protocols 列出**实测通过**的协议 (其它协议明确不报支持)。
+    "server.node.create": {"supported": b(cr), "since": 1 if b(cr) else None,
+                           "protocols": crp,
+                           "auto": ["uuid", "reality_keypair", "selfsigned_cert", "port"] if b(cr) else [],
+                           "argv": ["--proto", "--port", "--domain"] if b(cr) else [],
+                           "reason": None if b(cr) else crr},
     "service.control":    {"supported": True, "since": 1},
   },
   "prefix": {"client": "SB_SUBS_PREFIX", "server": "SB_SERVER_NAME"},
@@ -576,6 +595,172 @@ PY
 )" "ok"
 }
 
+# ------------------------------------------------------------------ server node create
+# 非交互建节点。这里只做四件事:
+#   1) 校验参数 (proto / port / domain / prefix / cert)
+#   2) 把每个问题的答案塞进 SB_ARG_* 环境变量, 调本项目**已有**的
+#      conf/<proto>.sh add_config (stdin 接 /dev/null) —— 不重写任何协议逻辑,
+#      写后校验 (backup → write_config → sb_check → 失败 rm -f) 也原样走它
+#   3) 从**落盘产物**里读回 tag / port / 路径 (不猜文件名, 不解析脚本输出)
+#   4) 输出单行 JSON
+# 退出码按 PCC 契约: 0 OK / 2 参数 / 3 不支持 / 4 冲突 / 1 内部 / 6 超时
+# (注意: 本命令的 CONFLICT=4、TIMEOUT=6 与文件头那份旧码表不同 —— 契约优先)
+CREATE_PROTOS=(vless)                # 当前实测通过的协议; 其它一律 UNSUPPORTED
+CREATE_TIMEOUT=120
+
+_create_port_busy() {  # $1=port -> 0 表示已被本机监听或被已有节点占用
+  local p="$1" f
+  if command -v ss >/dev/null 2>&1; then
+    ss -tuln 2>/dev/null | awk '{print $5}' | sed 's/.*[:]]*//' | grep -qx "$p" && return 0
+  fi
+  for f in "$ROOT"/config/*.json; do
+    [[ -f "$f" ]] || continue
+    jq -r '.inbounds[]?.listen_port // empty' "$f" 2>/dev/null | grep -qx "$p" && return 0
+  done
+  return 1
+}
+
+cmd_server_node_create() {
+  local proto="" port="" domain="" prefix="SB" cert="reality" flow="vision" saddr="auto"
+  while (( $# )); do
+    case "$1" in
+      --proto)       _need_value --proto "$#" "${2:-}";       proto="${2,,}"; shift 2 ;;
+      --port)        _need_value --port "$#" "${2:-}";        port="$2";       shift 2 ;;
+      --domain)      _need_value --domain "$#" "${2:-}";      domain="$2";     shift 2 ;;
+      --prefix)      _need_value --prefix "$#" "${2:-}";      prefix="$2";     shift 2 ;;
+      --cert)        _need_value --cert "$#" "${2:-}";        cert="${2,,}";   shift 2 ;;
+      --flow)        _need_value --flow "$#" "${2:-}";        flow="${2,,}";   shift 2 ;;
+      --server-addr) _need_value --server-addr "$#" "${2:-}"; saddr="$2";      shift 2 ;;
+      *) _json_fail INVALID_ARGUMENT "未知参数: $1" "null" 2 ;;
+    esac
+  done
+
+  # ---- 参数校验 (全部在动手之前) ----
+  [[ -n "$proto" ]] || _json_fail INVALID_ARGUMENT "缺少 --proto" "null" 2
+  local ok_proto="false" p
+  for p in "${CREATE_PROTOS[@]}"; do [[ "$p" == "$proto" ]] && ok_proto="true"; done
+  if [[ "$ok_proto" != "true" ]]; then
+    _json_fail UNSUPPORTED "协议 $proto 尚未支持非交互创建 (已支持: ${CREATE_PROTOS[*]})" \
+      "{\"protocols\":[\"${CREATE_PROTOS[0]}\"]}" 3
+  fi
+  [[ "$(detect_role)" != "client" ]] || _json_fail UNSUPPORTED "当前实例是客户端角色，不能建服务端节点" "null" 3
+
+  if [[ -n "$port" ]]; then
+    [[ "$port" =~ ^[0-9]+$ ]] || _json_fail INVALID_ARGUMENT "端口必须是数字: $port" "null" 2
+    (( 10#$port >= 1024 && 10#$port <= 65535 )) \
+      || _json_fail INVALID_ARGUMENT "端口范围 1024-65535: $port" "null" 2
+    port=$(( 10#$port ))
+    if _create_port_busy "$port"; then
+      _json_fail CONFLICT "端口 $port 已被占用" "{\"port\":$port}" 4
+    fi
+  fi
+  if [[ -n "$domain" ]]; then
+    [[ "$domain" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ && "$domain" == *.* ]] \
+      || _json_fail INVALID_ARGUMENT "域名不合法: $domain" "null" 2
+  fi
+  [[ "$prefix" =~ ^[A-Za-z0-9._-]+$ ]] \
+    || _json_fail INVALID_ARGUMENT "节点前缀只允许字母/数字/._-: $prefix" "null" 2
+  case "$cert" in reality|self) ;; *) _json_fail INVALID_ARGUMENT "--cert 只支持 reality|self: $cert" "null" 2 ;; esac
+  case "$flow" in vision|none) ;; *) _json_fail INVALID_ARGUMENT "--flow 只支持 vision|none: $flow" "null" 2 ;; esac
+  if [[ "$saddr" != "auto" ]]; then
+    [[ "$saddr" =~ ^[0-9A-Fa-f:.]+$ ]] || _json_fail INVALID_ARGUMENT "服务器地址不合法: $saddr" "null" 2
+  fi
+
+  # ---- 环境前置条件 ----
+  local module="$ROOT/conf/$proto.sh"
+  [[ -f "$module" ]] || module="$ROOT/src/conf/$proto.sh"
+  [[ -f "$module" ]] || _json_fail UNSUPPORTED "未安装协议模块 $proto.sh" "null" 3
+  local bin; bin="$(bin_path)" || bin="$ROOT/sing-box"
+  [[ -x "$bin" ]] || _json_fail INTERNAL "未找到可执行的 sing-box 内核: $bin（先安装内核）" "null" 1
+  [[ -d "$ROOT/config" ]] || _json_fail UNSUPPORTED "未安装服务端组件（缺少 config/）" "null" 3
+  command -v jq >/dev/null 2>&1 || _json_fail INTERNAL "缺少 jq 依赖" "null" 1
+  mkdir -p "$ROOT/out" "$ROOT/backup" 2>/dev/null
+
+  # ---- 调已有 add_config (SB_ARG_* 参数层) ----
+  local log before after rc=0 newf tag port_out cfg
+  log=$(mktemp); before=$(mktemp); after=$(mktemp)
+  find "$ROOT/config" -maxdepth 1 -name "$proto-*.json" -printf '%f\n' 2>/dev/null | sort >"$before"
+
+  local -a env_args=(
+    "SB_ROOT=$ROOT" "SB_CONFIG_DIR=$ROOT/config" "SB_OUT_DIR=$ROOT/out"
+    "SB_BACKUP_DIR=$ROOT/backup" "SB_BIN=$bin" "SB_SERVICE=sing-box"
+    "SB_ARG_CERT=$cert" "SB_ARG_TRANSPORT=tcp" "SB_ARG_ACCESS_MODE=direct"
+    "SB_ARG_FLOW=$flow" "SB_ARG_MUX=0" "SB_ARG_FRAGMENT=0" "SB_ARG_ECH=0"
+    "SB_ARG_UTLS_FP=chrome" "SB_ARG_PRESET=none" "SB_ARG_SERVER_ADDR=$saddr"
+    "SB_ARG_SERVER_NAME=$prefix" "SB_NO_NAME_PROMPT=1"
+  )
+  [[ -n "$port" ]]   && env_args+=("SB_ARG_PORT=$port")
+  [[ -n "$domain" ]] && env_args+=("SB_ARG_DOMAIN=$domain")
+
+  local -a run=(bash "$module" add)
+  command -v timeout >/dev/null 2>&1 && run=(timeout "$CREATE_TIMEOUT" "${run[@]}")
+  ( cd "$ROOT" && exec env -i PATH="$PATH" HOME="${HOME:-/root}" "${env_args[@]}" "${run[@]}" ) \
+    </dev/null >"$log" 2>&1 || rc=$?
+
+  find "$ROOT/config" -maxdepth 1 -name "$proto-*.json" -printf '%f\n' 2>/dev/null | sort >"$after"
+  local -a new_files=()
+  while IFS= read -r p; do [[ -n "$p" ]] && new_files+=("$p"); done < <(comm -13 "$before" "$after")
+  rm -f "$before" "$after"
+
+  local tailmsg; tailmsg=$(grep -v '^\[.*\]$' "$log" 2>/dev/null | tail -3 | tr '\n' ' ')
+  local -a news=()
+  for p in "${new_files[@]}"; do news+=("$ROOT/config/$p"); done
+
+  if (( rc == 124 )); then
+    # 超时 = 本次创建没有完成 (客户端产物可能只写了一半), 新增分片一律回滚,
+    # 不给调用方留一个"报失败了却真存在"的幽灵节点。
+    for cfg in "${news[@]}"; do rm -f "$cfg"; done
+    rm -f "$log"
+    _json_fail TIMEOUT "创建节点超时 (>${CREATE_TIMEOUT}s)，已回滚新增配置" "null" 6
+  fi
+  if (( rc != 0 )); then
+    if grep -q "已被占用" "$log" 2>/dev/null; then
+      rm -f "$log"; _json_fail CONFLICT "端口被占用（协议脚本拒绝）" "null" 4
+    fi
+    rm -f "$log"
+    _json_fail INTERNAL "创建失败 (exit=$rc): $(printf '%s' "$tailmsg" | cut -c1-300)" "null" 1
+  fi
+  if (( ${#news[@]} == 0 )); then
+    rm -f "$log"
+    _json_fail INTERNAL "协议脚本返回成功但没有新增配置文件（拒绝报告假成功）" "null" 1
+  fi
+  if (( ${#news[@]} > 1 )); then
+    rm -f "$log"
+    _json_fail INTERNAL "一次创建产生了 ${#news[@]} 个新配置文件: ${new_files[*]}" "null" 1
+  fi
+  cfg="${news[0]}"
+
+  # ---- 独立复核: 落盘后的配置必须能被内核整体载入 ----
+  if ! "$bin" check -D "$ROOT" -C "$ROOT/config" >/dev/null 2>&1; then
+    rm -f "$cfg" "$log"
+    _json_fail INTERNAL "新配置未通过 sing-box check，已删除 $cfg" "null" 1
+  fi
+
+  tag=$(jq -r '.inbounds[0].tag // empty' "$cfg" 2>/dev/null)
+  port_out=$(jq -r '.inbounds[0].listen_port // empty' "$cfg" 2>/dev/null)
+  if [[ -z "$tag" || ! "$port_out" =~ ^[0-9]+$ ]]; then
+    rm -f "$log"
+    _json_fail INTERNAL "无法从新配置读取 tag/端口: $cfg" "null" 1
+  fi
+  rm -f "$log"
+  emit "$(python3 - "$proto" "$tag" "$port_out" "$cfg" <<'PY'
+import json, sys
+proto, tag, port, path = sys.argv[1:5]
+print(json.dumps({"kernel": "sing-box", "node": tag, "protocol": proto,
+                  "port": int(port), "config": path}, ensure_ascii=False))
+PY
+)" "created"
+}
+
+cmd_server_node() {
+  local sub="${1:-}"; shift || true
+  case "$sub" in
+    create) cmd_server_node_create "$@" ;;
+    "")     _json_fail INVALID_ARGUMENT "缺少 node 子命令 (create)" "null" 2 ;;
+    *)      _json_fail UNSUPPORTED "server node $sub 未实现" "null" 3 ;;
+  esac
+}
+
 # ------------------------------------------------------------------ 分发
 CMD="${1:-}"; shift || true
 
@@ -604,7 +789,7 @@ case "$CMD" in
     sub="${1:-}"; shift || true
     case "$sub" in
       nodes)  cmd_server_nodes ;;
-      node)   _json_fail UNSUPPORTED "server node create/remove 需要上游协议脚本参数化（见设计报告 P6）" "null" 3 ;;
+      node)   cmd_server_node "$@" ;;
       "")     _json_fail INVALID_ARGUMENT "缺少 server 子命令" "null" 2 ;;
       *)      _json_fail UNSUPPORTED "server $sub 未实现" "null" 3 ;;
     esac ;;

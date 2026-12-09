@@ -17,7 +17,89 @@ extract_cert_domain() {
     echo "$dom"
 }
 
+# 准备 Reality 材料 (密钥对 / short_id / 握手域名), 结果写全局:
+#   REAL_PRIV REAL_PUB REAL_SID CERT_DOMAIN CERT_MODE=reality CERT_FILE="" KEY_FILE=""
+# 交互菜单和非交互 (SB_ARG_CERT=reality) 共用这一份 —— 两处各写一遍必然分叉。
+vless_reality_material() { # [$1=握手域名, 空则从域名池随机]
+    local kp_out rnd sid
+    if [[ -f "$SB_OUT_DIR/reality-keys.json" ]]; then
+        REAL_PRIV=$(jq -r .private_key "$SB_OUT_DIR/reality-keys.json" 2>/dev/null)
+        REAL_PUB=$(jq -r .public_key "$SB_OUT_DIR/reality-keys.json" 2>/dev/null)
+    fi
+    if [[ -z "${REAL_PRIV:-}" || -z "${REAL_PUB:-}" ]]; then
+        # 原实现 `awk '/PrivateKey/{print $2}'` 只取了 PrivateKey 一行, 于是
+        # REAL_PUB 恒为空 —— 服务端配置只用私钥, check 照样通过, 而客户端产物
+        # 里 public_key="" 会让任何客户端都连不上 (静默的假成功)。
+        # 这里两条 key 分别取, 两个都拿到才算成功。
+        kp_out=$("$SB_BIN" generate reality-keypair 2>/dev/null)
+        REAL_PRIV=$(printf '%s\n' "$kp_out" | awk -F': ' '/^PrivateKey:/{print $2; exit}')
+        REAL_PUB=$(printf '%s\n' "$kp_out"  | awk -F': ' '/^PublicKey:/{print $2; exit}')
+    fi
+    [[ -n "${REAL_PRIV:-}" && -n "${REAL_PUB:-}" ]] || {
+        print_error "无法生成 Reality 密钥对 (内核: $SB_BIN)"; return 1; }
+    mkdir -p "$SB_OUT_DIR"
+    printf '{"private_key":"%s","public_key":"%s"}\n' "$REAL_PRIV" "$REAL_PUB" \
+        > "$SB_OUT_DIR/reality-keys.json"
+    rnd="${1:-}"
+    [[ -n "$rnd" ]] || rnd=$(sb_arg DOMAIN 2>/dev/null || true)
+    [[ -n "$rnd" ]] || rnd=$(reality_random_domain)
+    # Reality 的 server_name 就是握手目标 —— 客户端拿它当 SNI, 服务端拿它
+    # 转发 TLS。必须是**真实可解析**的域名, 解析不了服务端会直接拒绝。
+    [[ -n "$rnd" ]] || { print_error "Reality 目标域名池为空"; return 1; }
+    sid=$(sb_real_shortid)
+    CERT_DOMAIN="$rnd"; REAL_SID="$sid"; CERT_MODE="reality"
+    CERT_FILE=""; KEY_FILE=""; CERT_TRUSTED=false
+    return 0
+}
+
 ask_cert() {
+    # ---- 非交互层 (SB_ARG_CERT) ----
+    # kctl.sh server node create 用: 有值就直接定证书方案, 不打印菜单也不读
+    # stdin; 未设置时下面的交互路径逐字不变。
+    #   SB_ARG_CERT=reality -> 自建 Reality (密钥对/short_id 自动生成)
+    #   SB_ARG_CERT=self    -> 自签证书 (SB_ARG_DOMAIN 可指定 CN, 否则随机域名)
+    #   SB_ARG_CERT=real    -> 复用已有真证书 (SB_ARG_CERT_FILE/KEY_FILE 必填)
+    if sb_arg CERT >/dev/null; then
+        local _mode _dom
+        _mode=$(sb_arg CERT); _dom=$(sb_arg DOMAIN || true)
+        case "$_mode" in
+            reality)
+                vless_reality_material "$_dom" || return 1
+                ;;
+            self)
+                local _sd="${_dom:-$(random_domain)}"
+                [[ -n "$_sd" ]] || { print_error "无法生成自签域名"; return 1; }
+                CERT_MODE="real"
+                CERT_FILE="$CERT_DIR/cert-$_sd.crt"; KEY_FILE="$CERT_DIR/key-$_sd.key"
+                mkdir -p "$CERT_DIR"
+                if [[ ! -f "$CERT_FILE" ]]; then
+                    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+                        -keyout "$KEY_FILE" -out "$CERT_FILE" -days 3650 \
+                        -subj "/CN=$_sd" -addext "subjectAltName=DNS:$_sd" >/dev/null 2>&1
+                fi
+                [[ -s "$CERT_FILE" && -s "$KEY_FILE" ]] || {
+                    print_error "自签证书生成失败: $CERT_FILE"; return 1; }
+                CERT_DOMAIN="$_sd"; CERT_TRUSTED=false
+                ;;
+            real)
+                local _cf _kf
+                _cf=$(sb_arg CERT_FILE || true); _kf=$(sb_arg KEY_FILE || true)
+                [[ -f "$_cf" && -f "$_kf" ]] || {
+                    print_error "SB_ARG_CERT=real 需要 SB_ARG_CERT_FILE / SB_ARG_KEY_FILE 指向已存在的文件"
+                    return 1; }
+                CERT_MODE="real"; CERT_FILE="$_cf"; KEY_FILE="$_kf"
+                CERT_DOMAIN="${_dom:-$(extract_cert_domain "$_cf")}"
+                if ! cert_not_expired "$_cf"; then
+                    print_error "证书已过期或无法读取: $_cf"; return 1
+                fi
+                CERT_TRUSTED=true
+                ;;
+            *)
+                print_error "SB_ARG_CERT 非法: $_mode (reality|self|real)"; return 1
+                ;;
+        esac
+        return 0
+    fi
     # 批量生成且启用 CDN: 直接选真证书。
     # 自签无法被 Cloudflare 回源, 走 CDN 也没有意义, 所以批量 CDN 必须用真证书。
     if [[ "${SB_BATCH:-}" == "1" && "${SB_BATCH_CDN:-0}" == "1" ]]; then
@@ -45,32 +127,15 @@ ask_cert() {
     read -r -p "  选择 (回车=${cert_def}): " c
     c=$(clean_input "$c"); [[ -z "$c" ]] && c=$cert_def
     if [[ "$c" == "3" ]]; then
-        local kp rnd sid
-        [[ -f "$SB_OUT_DIR/reality-keys.json" ]] && {
-            REAL_PRIV=$(jq -r .private_key "$SB_OUT_DIR/reality-keys.json")
-            REAL_PUB=$(jq -r .public_key "$SB_OUT_DIR/reality-keys.json")
-        }
-        [[ -z "${REAL_PRIV:-}" ]] && {
-            mapfile -t kp < <("$SB_BIN" generate reality-keypair 2>/dev/null | awk -F': ' '/PrivateKey/{print $2}')
-            [[ ${#kp[@]} -ge 1 ]] && { REAL_PRIV="${kp[0]}"; REAL_PUB="${kp[1]}"; }
-        }
-        [[ -z "${REAL_PRIV:-}" ]] && { print_err "无法生成 Reality 密钥对"; return 1; }
-        mkdir -p "$SB_OUT_DIR"
-        printf '{"private_key":"%s","public_key":"%s"}\n' "$REAL_PRIV" "$REAL_PUB" \
-            > "$SB_OUT_DIR/reality-keys.json"
-        rnd=$(reality_random_domain)
-        sid=$(sb_real_shortid)
-        # Reality 的 server_name 就是握手目标 —— 客户端拿它当 SNI, 服务端拿它
-        # 转发 TLS。必须是**真实可解析**的域名, 解析不了服务端会直接拒绝。
-        [[ -z "${rnd}" ]] && { print_err "Reality 目标域名池为空"; return 1; }
-        CERT_DOMAIN="$rnd"; REAL_SID="$sid"; CERT_MODE="reality"
-        CERT_FILE=""; KEY_FILE=""; CERT_TRUSTED=false
+        # 交互与非交互共用同一份 Reality 材料逻辑 (见 vless_reality_material)
+        vless_reality_material || return 1
         return 0
     fi
     CERT_MODE="real"
     if [[ "$c" == "2" ]]; then
         local dom
-        dom=$(safe_read "自签域名" "$(random_domain)")
+        # 非交互只给 SB_ARG_DOMAIN 时也直接采用, 不再问
+        if ! dom=$(sb_arg DOMAIN); then dom=$(safe_read "自签域名" "$(random_domain)"); fi
         CERT_FILE="$CERT_DIR/cert-$dom.crt"; KEY_FILE="$CERT_DIR/key-$dom.key"
         mkdir -p "$CERT_DIR"
         if [[ ! -f "$CERT_FILE" ]]; then
