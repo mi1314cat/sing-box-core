@@ -20,6 +20,8 @@
 #   kctl.sh server node create --proto <id> --port <N> [--domain D] [--json]
 #                                 [--cert reality|self] [--prefix P] [--flow vision|none]
 #                                 [--server-addr <ADDR|auto>]
+#   kctl.sh server upgrade [--to <ver>] [--dry-run] [--status] [--json]
+#                                 （备份 → 升级 → 验证 → 失败自动回滚 → 日志）
 #   kctl.sh service status|start|stop|restart [--json]
 #
 # 退出码：0 OK / 2 参数 / 3 不支持 / 4 不存在 / 5 冲突 / 6 权限 / 7 缺依赖 / 8 超时 / 1 内部
@@ -187,6 +189,7 @@ cmd_capabilities() {
   fi
   # server.config.validate: 需要服务端组件 + config/ 目录 + 可执行内核（单文件 check）
   # server.node.export:   只需要 config/ 目录（纯读文件名/端口，不跑内核）
+  # server.upgrade:       额外要求"非交互升级入口" conf/core.sh（没有它就只能 UNSUPPORTED）
   local vok="false" eok="false" vrr="未安装服务端组件" err="未安装服务端组件"
   if [[ "$srv" == "true" && -d "$ROOT/config" ]]; then
     eok="true"; err=""
@@ -194,11 +197,20 @@ cmd_capabilities() {
     if [[ -x "$_bin" ]]; then vok="true"; vrr=""
     else vrr="未找到可执行的 sing-box 内核二进制"; fi
   fi
+  local upok="false" uprr="未安装服务端组件"
+  if [[ "$srv" == "true" && -d "$ROOT/config" ]]; then
+    uprr="未找到可执行的 sing-box 内核二进制"
+    _bin="$(bin_path)" || _bin="$ROOT/sing-box"
+    if [[ -x "$_bin" ]]; then
+      if [[ -n "$(_core_sh)" ]]; then upok="true"; uprr=""
+      else uprr="未找到 conf/core.sh（没有可用的非交互内核升级入口）"; fi
+    fi
+  fi
   emit "$(python3 - "$role" "$imp" "$list" "$rem" "$srv" "$SCHEMA" "$CLIENT_ROOT_DIR" \
-            "$cr" "$crr" "$crp" "$vok" "$vrr" "$eok" "$err" <<'PY'
+            "$cr" "$crr" "$crp" "$vok" "$vrr" "$eok" "$err" "$upok" "$uprr" <<'PY'
 import json, sys
 (role, imp, lst, rem, srv, schema, croot, cr, crr, crp,
- vok, vrr, eok, err) = sys.argv[1:15]
+ vok, vrr, eok, err, upok, uprr) = sys.argv[1:17]
 b = (lambda s: s == "true")
 crp = json.loads(crp) if crp else []
 print(json.dumps({
@@ -260,6 +272,17 @@ print(json.dumps({
                            "secrets_included": False,
                            "argv": ["--name", "--json"] if b(eok) else [],
                            "reason": None if b(eok) else err},
+    # 内核升级: 备份 → 升级(conf/core.sh install) → 验证 → 失败自动回滚 → upgrade-history.jsonl。
+    # 支持度要求 "服务端组件 + config/ + 可执行内核 + conf/core.sh" 四者齐备; 缺升级入口
+    # 就如实报 UNSUPPORTED, 不假装能升。
+    "server.upgrade":     {"supported": b(upok), "since": 1 if b(upok) else None,
+                           "mode": "backup+verify+rollback",
+                           "entry": "conf/core.sh install <ver>" if b(upok) else None,
+                           "argv": ["--to", "--dry-run", "--status", "--json"] if b(upok) else [],
+                           "journal": "upgrade-history.jsonl",
+                           "codes": ["OK", "ROLLED_BACK", "ROLLBACK_FAILED", "UNSUPPORTED",
+                                     "DEPENDENCY_MISSING"],
+                           "reason": None if b(upok) else uprr},
     "service.control":    {"supported": True, "since": 1},
   },
   "prefix": {"client": "SB_SUBS_PREFIX", "server": "SB_SERVER_NAME"},
@@ -919,6 +942,733 @@ cmd_server_node() {
   esac
 }
 
+# ------------------------------------------------------------------ server upgrade
+# 契约: handoff/design-2026-12-09/UPGRADE-CONTRACT.md
+# 用户原话: "更新内核导致无法运行 → 自动回退 → 明确告诉我是更新导致的 → 有日志 → Web 能看到"
+#
+# 升级入口**复用本项目既有路径** `conf/core.sh install <ver>`（面板「安装/内核管理 →
+# 2) 安装/重装内核」和「4) 版本管理 → 3) 安装指定版本」走的就是它，非交互、零提问）。
+# 它自己只做到「新二进制能 check 现有配置 + 能 version」，**不重启服务** —— 所以
+# 「重启 + 端到端验证」由本命令负责。VERSION 只哈希 src/，与本命令的 from/to（内核
+# 版本，来自 `sing-box version`）无关，本轮不动那套机制。
+#
+# 三条红线（与契约一致）:
+#   1) 先备份再动: 二进制 + config/ + conf/ + systemd 单元，任一失败就不升级(fail-closed);
+#   2) 验证只认真实状态: unit 是否 active + config/*.json 逐文件 `check -c` + 配置里
+#      声明的端口是否真的在听；任何一项不过 → 回滚 → 再验一次；
+#   3) 归因明确: cause="upgrade"，message 里必须写清「已回滚到 <旧版本>」「本次故障由
+#      升级导致」「哪一项没过」。
+UPGRADE_KEEP=50                                    # 日志滚动保留条数
+UPGRADE_STATUS_N=20                                # --status 返回的历史条数
+UPGRADE_VERIFY_WAIT="${KCTL_VERIFY_WAIT:-10}"      # 验证等待窗口(秒): 单元/端口起得慢
+UPGRADE_INSTALL_TIMEOUT="${KCTL_INSTALL_TIMEOUT:-600}"
+UPGRADE_UNIT="${SB_SERVICE:-sing-box.service}"
+[[ "$UPGRADE_UNIT" == *.service ]] || UPGRADE_UNIT="$UPGRADE_UNIT.service"
+RESTORE_ERR=""
+RV_ROK=1; RV_JSON=""; RV_VER=""
+
+# actor 只影响日志里"谁干的"(面板/CLI)，不影响任何判定
+_upgrade_actor() { printf '%s' "${KCTL_ACTOR:-${PCC_ACTOR:-cli}}"; }
+
+# 非交互升级入口: 安装根下 conf/core.sh（仓库 checkout 里是 src/conf/core.sh）
+_core_sh() {
+  local c
+  for c in "$ROOT/conf/core.sh" "$ROOT/src/conf/core.sh"; do
+    [[ -f "$c" ]] && { printf '%s' "$c"; return 0; }
+  done
+  return 1
+}
+
+# systemd 单元文件路径: 备份/回滚的对象。SB_UNIT_FILE 是显式覆盖（非 systemd 布局 /
+# 沙箱测试用），默认按单元名在标准位置找，找不到就退到约定路径。
+_upgrade_unit_file() {
+  if [[ -n "${SB_UNIT_FILE:-}" ]]; then printf '%s' "$SB_UNIT_FILE"; return 0; fi
+  local n="$UPGRADE_UNIT" p
+  for p in "/etc/systemd/system/$n" "/lib/systemd/system/$n" "/usr/lib/systemd/system/$n"; do
+    [[ -f "$p" ]] && { printf '%s' "$p"; return 0; }
+  done
+  if command -v systemctl >/dev/null 2>&1; then
+    local -a _q=(systemctl show -p FragmentPath "$n")
+    command -v timeout >/dev/null 2>&1 && _q=(timeout 5 "${_q[@]}")
+    p="$("${_q[@]}" 2>/dev/null | sed -n 's/^FragmentPath=//p' | head -1)"
+    [[ -n "$p" && -f "$p" ]] && { printf '%s' "$p"; return 0; }
+  fi
+  printf '/etc/systemd/system/%s' "$n"
+}
+
+_kernel_version() { "$1" version 2>/dev/null | head -1 | awk '{print $3}'; }
+
+# 最新 stable: 复用 core.sh 自己的 sb_latest_version（API + releases/latest 重定向兜底），
+# 不在这里重写一份。source 在子 shell 里做，不污染本进程。
+_latest_kernel_version() {
+  local core_sh; core_sh="$(_core_sh)" || return 0
+  (
+    export SB_ROOT="$ROOT" SB_CONFIG_DIR="$ROOT/config" SB_OUT_DIR="$ROOT/out" \
+           SB_BIN="$ROOT/sing-box" SB_SERVICE="$UPGRADE_UNIT"
+    # shellcheck disable=SC1090
+    source "$core_sh" >/dev/null 2>&1 || exit 0
+    sb_latest_version 2>/dev/null
+  ) | head -1 | tr -d '[:space:]' | sed 's/^v//'
+}
+
+_upgrade_tag() { printf '%s' "${1:-unknown}" | sed -E 's#[^A-Za-z0-9._-]#_#g' | cut -c1-32; }
+_upgrade_backup_dir() {
+  printf '%s/backup/upgrade-%s-from-%s-to-%s' "$ROOT" "$(date +%Y%m%d-%H%M%S)" \
+    "$(_upgrade_tag "$1")" "$(_upgrade_tag "$2")"
+}
+
+# 备份: 二进制 + config/ + conf/ + 单元文件。**任一失败 = 返回 1 = 本次不升级**。
+# 成功时 stdout 只打印备份目录（提示一律走 stderr/丢弃），失败时 stdout 必须为空。
+_upgrade_backup() {  # $1=bin $2=from $3=to $4=unit 文件 $5=actor
+  local bin="$1" from="$2" to="$3" unitf="$4" actor="$5" bdir
+  bdir="$(_upgrade_backup_dir "$from" "$to")"
+  # 备份里有节点密钥: 目录 0700（-m 只对最深一级生效，所以分两步建）
+  mkdir -p "$(dirname "$bdir")" 2>/dev/null || return 1
+  [[ -d "$bdir" ]] || mkdir -m 700 "$bdir" 2>/dev/null || return 1
+  [[ -d "$bdir" && -f "$bin" ]] || { rm -rf "$bdir" 2>/dev/null; return 1; }
+  cp -a "$bin" "$bdir/sing-box" 2>/dev/null || { rm -rf "$bdir" 2>/dev/null; return 1; }
+  cp -a "$ROOT/config" "$bdir/config" 2>/dev/null || { rm -rf "$bdir" 2>/dev/null; return 1; }
+  cp -a "$ROOT/conf" "$bdir/conf" 2>/dev/null || { rm -rf "$bdir" 2>/dev/null; return 1; }
+  if [[ -n "$unitf" && -f "$unitf" ]]; then
+    cp -a "$unitf" "$bdir/unit.service" 2>/dev/null || { rm -rf "$bdir" 2>/dev/null; return 1; }
+  fi
+  # 复核: 三件关键备份真的在盘上，缺一个就当备份失败（宁可这次不升）
+  [[ -s "$bdir/sing-box" && -d "$bdir/config" && -d "$bdir/conf" ]] \
+    || { rm -rf "$bdir" 2>/dev/null; return 1; }
+  python3 - "$bdir" "$bin" "$from" "$to" "$unitf" "$actor" <<'PY' 2>/dev/null || true
+import json, os, sys, time
+bdir, binp, frm, to, unitf, actor = (list(sys.argv[1:7]) + [""]*6)[:6]
+json.dump({"ts": int(time.time()), "from": frm, "to": to, "binary": binp,
+           "unit_file": unitf or None, "actor": actor or None},
+          open(os.path.join(bdir, "manifest.json"), "w", encoding="utf-8"),
+          ensure_ascii=False, indent=2)
+PY
+  printf '%s' "$bdir"
+}
+
+# 还原: 二进制 / config/ / conf/ / 单元文件。
+#   * config/ **只覆盖不删除** —— 里面是用户的节点，回滚不许删用户数据；
+#   * conf/ 整份回滚（删掉本次新增的、再拷回旧的），与 install.sh restore_scripts 同口径，
+#     否则"新版才有的坏文件"会留在旧版 conf 里，下次升级重复同一个失败；
+#   * 二进制先写同目录临时文件再 rename，不留下半截文件。
+# 失败不抛错，写进 RESTORE_ERR，由调用方决定 ROLLED_BACK / ROLLBACK_FAILED。
+_upgrade_restore() {  # $1=备份目录 $2=单元文件 $3=bin
+  local bdir="$1" unitf="$2" bin="$3" err=""
+  # 运行中的进程握着旧 inode，直接覆盖文件对已跑的进程无效 —— 必须先停
+  systemctl stop "$UPGRADE_UNIT" >/dev/null 2>&1 || true
+  if [[ -f "$bdir/sing-box" ]]; then
+    local t; t="$(dirname "$bin")/.sing-box.restore.$$"
+    if cp -a "$bdir/sing-box" "$t" 2>/dev/null && chmod 755 "$t" 2>/dev/null \
+       && mv -f "$t" "$bin" 2>/dev/null; then
+      :
+    else
+      rm -f "$t" 2>/dev/null; err+="二进制还原失败; "
+    fi
+  else
+    err+="备份中缺少二进制; "
+  fi
+  if [[ -d "$bdir/config" ]]; then
+    cp -a "$bdir/config/." "$ROOT/config/" 2>/dev/null || err+="config/ 还原失败; "
+  else
+    err+="备份中缺少 config/; "
+  fi
+  if [[ -d "$bdir/conf" ]]; then
+    local f name
+    for f in "$ROOT"/conf/* "$ROOT"/conf/.[!.]*; do
+      [[ -e "$f" || -L "$f" ]] || continue
+      name="$(basename "$f")"
+      [[ -e "$bdir/conf/$name" || -L "$bdir/conf/$name" ]] && continue
+      rm -rf "$f" 2>/dev/null || err+="清理本次新增的 conf/$name 失败; "
+    done
+    cp -a "$bdir/conf/." "$ROOT/conf/" 2>/dev/null || err+="conf/ 还原失败; "
+    chmod +x "$ROOT/conf/"*.sh 2>/dev/null || true
+  else
+    err+="备份中缺少 conf/; "
+  fi
+  if [[ -f "$bdir/unit.service" && -n "$unitf" ]]; then
+    cp -f "$bdir/unit.service" "$unitf" 2>/dev/null || err+="systemd 单元还原失败; "
+    systemctl daemon-reload >/dev/null 2>&1 || true
+  fi
+  RESTORE_ERR="$err"
+  [[ -z "$err" ]]
+}
+
+_restart_unit() { systemctl restart "$UPGRADE_UNIT" >/dev/null 2>&1; }
+
+# 一次"真实状态"快照。三项判据各自独立取证:
+#   unit_active    ← systemctl is-active <unit>（真实 systemd 状态）
+#   config_valid   ← 当前二进制逐个 `check -c <file>`（全部 rc=0 才算过）
+#   port_listening ← 配置 inbounds[].listen_port 是否真的在监听。/proc/net/{tcp,tcp6,
+#                    udp,udp6} 为主（内核状态的唯一真源），ss 兜底，最后才用 TCP
+#                    connect 探测（某些容器里 netlink 与 procfs 都被裁掉）。
+#                    UDP 在 connect 模式下无法证明，一律记 ports_unprobed，**不据此判失败**。
+# 等待窗口内轮询（单元/端口起来需要时间），超时后仍按当前真实状态判。
+_verify_snapshot() {  # $1=bin $2=config 目录 $3=unit $4=等待秒数 $5=unit 文件是否存在(1/0)
+  python3 - "$1" "$2" "$3" "$4" "${5:-1}" <<'PY'
+import glob, json, os, re, shutil, socket, subprocess, sys, time
+
+binp, cdir, unit, wait, has_unit = sys.argv[1:6]
+try:
+    wait = max(0, int(wait or 0))
+except Exception:
+    wait = 0                          # KCTL_VERIFY_WAIT 写错不许把验证脚本搞崩（崩=假失败）
+QUIC = ("hysteria2", "tuic")          # 这两个 inbounds 是 UDP/QUIC 监听
+
+def run(a, t=15):
+    try:
+        p = subprocess.run(a, capture_output=True, text=True, timeout=t)
+        return p.returncode, ((p.stdout or "") + (p.stderr or ""))
+    except Exception as exc:
+        return 127, "{}: {}".format(type(exc).__name__, exc)
+
+def declared():
+    """[(port, {family}, [probe 地址])]，family ∈ tcp|udp"""
+    out, seen = [], {}
+    for f in sorted(glob.glob(os.path.join(cdir, "*.json"))):
+        try:
+            doc = json.load(open(f, encoding="utf-8"))
+        except Exception:
+            continue
+        for ib in (doc.get("inbounds") or []):
+            if not isinstance(ib, dict):
+                continue
+            port = ib.get("listen_port")
+            if not isinstance(port, int) or not (0 < port < 65536):
+                continue
+            fam = "udp" if str(ib.get("type", "")) in QUIC else "tcp"
+            listen = str(ib.get("listen") or "").strip()
+            addrs = [listen] if listen and listen not in ("0.0.0.0", "::", "[::]") \
+                    else ["127.0.0.1", "::1"]
+            if port in seen:
+                seen[port]["families"].add(fam)
+                seen[port]["addrs"].extend(a for a in addrs if a not in seen[port]["addrs"])
+                continue
+            rec = {"families": {fam}, "addrs": list(addrs)}
+            seen[port] = rec
+            out.append((port, rec["families"], rec["addrs"]))
+    return out
+
+def proc_ports():
+    found, readable = set(), False
+    for name in ("tcp", "tcp6", "udp", "udp6"):
+        try:
+            data = open("/proc/net/" + name, encoding="ascii", errors="ignore").read()
+        except Exception:
+            continue
+        readable = True
+        if not data.strip():
+            continue
+        udp = name.startswith("udp")
+        for ln in data.splitlines()[1:]:
+            f = ln.split()
+            if len(f) < 4:
+                continue
+            if not udp and f[3] != "0A":        # TCP 只认 LISTEN
+                continue
+            try:
+                port = int(f[1].rsplit(":", 1)[1], 16)
+            except Exception:
+                continue
+            if port:
+                found.add(port)
+    # 真实内核的 /proc/net/tcp 至少有表头；全空说明这份 procfs 不可信（容器/沙箱）
+    return found if (readable and found) else None
+
+def ss_ports():
+    if not shutil.which("ss"):
+        return None
+    rc, out = run(["ss", "-tulnH"], 8)
+    if rc != 0 or not out.strip():
+        return None
+    ports = set()
+    for ln in out.splitlines():
+        # 本地地址是**第一个带数字端口的 token**（Netid/State/队列列都不带 ":"，
+        # peer 列的端口是 "*"），不写死列号，跨 ss 版本更稳。
+        for tok in ln.split():
+            m = re.search(r":(\d+)$", tok)
+            if m:
+                ports.add(int(m.group(1)))
+                break
+    return ports or None
+
+def connect_ports(wanted):
+    """最后兜底: 对 TCP 端口做真实握手。refused=明确没在听, 超时=无法判定。"""
+    listening, dead, unknown = set(), set(), set()
+    for port, fams, addrs in wanted:
+        if "tcp" not in fams:
+            unknown.add(port)                  # UDP 无法用 connect 证明
+            continue
+        verdict = "unknown"
+        for a in addrs:
+            try:
+                c = socket.create_connection((a.strip("[]"), port), timeout=0.5)
+                c.close()
+                verdict = "open"
+                break
+            except ConnectionRefusedError:
+                if verdict != "open":
+                    verdict = "refused"
+            except OSError:
+                continue                       # 不可达/超时: 不下结论
+        if verdict == "open":
+            listening.add(port)
+        elif verdict == "refused":
+            dead.add(port)
+        else:
+            unknown.add(port)
+    return listening, dead, unknown
+
+wanted = declared()
+
+def snapshot_ports():
+    proc = proc_ports()
+    if proc is not None:
+        return proc, [p for p, _f, _a in wanted if p not in proc], [], "proc"
+    ss = ss_ports()
+    if ss is not None:
+        return ss, [p for p, _f, _a in wanted if p not in ss], [], "ss"
+    listening, dead, unknown = connect_ports(wanted)
+    return (listening,
+            [p for p, _f, _a in wanted if p in dead],
+            [p for p, _f, _a in wanted if p in unknown],
+            "connect")
+
+checked, fails = 0, []
+files = sorted(glob.glob(os.path.join(cdir, "*.json")))
+if not (os.path.isfile(binp) and os.access(binp, os.X_OK)):
+    checked = len(files)
+    fails = [{"file": "sing-box", "output_tail": "内核二进制缺失或不可执行: " + binp}]
+else:
+    for f in files:
+        checked += 1
+        rc, out = run([binp, "check", "-c", f], 30)
+        if rc != 0:
+            fails.append({"file": os.path.basename(f), "output_tail": out.strip()[-400:]})
+
+def is_active():
+    rc, out = run(["systemctl", "is-active", unit], 8)
+    st = (out.strip().splitlines() or ["unknown"])[0].strip() or "unknown"
+    return st, (rc == 0 and st == "active")
+
+status, active = is_active()
+listening, missing, unprobed, psrc = snapshot_ports()
+if wait:
+    deadline = time.time() + wait
+    while (not active or missing) and time.time() < deadline:
+        time.sleep(1)
+        status, active = is_active()
+        listening, missing, unprobed, psrc = snapshot_ports()
+
+unit_ok, note = active, ""
+if not has_unit or has_unit == "0":
+    # 非 systemd 安装（没有单元文件）: 单元这项不适用，但必须显式标出来，不冒充"验过"
+    unit_ok, note = True, "no systemd unit file: unit check not applicable"
+
+doc = {
+    "unit": unit, "unit_active": bool(unit_ok), "unit_status": status,
+    "port_listening": not missing,
+    "ports_declared": [p for p, _f, _a in wanted],
+    "ports_missing": missing, "ports_probe": psrc,
+    "config_valid": not fails, "config_checked": checked,
+    "cmd": "sing-box check -c <file>",
+}
+if unprobed:
+    doc["ports_unprobed"] = unprobed
+    doc["ports_unprobed_reason"] = "本机拿不到 /proc/net 与 ss，UDP 端口无法判定（未据此判失败）"
+if fails:
+    doc["config_failures"] = fails
+if note:
+    doc["unit_check"] = "not_applicable"
+print(json.dumps(doc, ensure_ascii=False))
+PY
+}
+
+_verify_ok() {  # $1=verify JSON -> 0 = 三项全过
+  python3 -c 'import json,sys
+try: d = json.loads(sys.argv[1])
+except Exception: sys.exit(1)
+sys.exit(0 if (d.get("unit_active") is True and d.get("port_listening") is True
+               and d.get("config_valid") is True) else 1)' "${1:-}"
+}
+
+# 把 verify JSON 翻成人话（失败判据），message 里必须能看出"哪项没过"。
+# 三项全过时输出空串 —— 调用方据此不该再报"回滚失败"。
+_verify_cause() {
+  python3 - "${1:-{\}}" <<'PY'
+import json, sys
+try:
+    d = json.loads(sys.argv[1])
+except Exception:
+    print("验证结果不可解析")
+    sys.exit(0)
+if d.get("unit_active") is True and d.get("port_listening") is True \
+        and d.get("config_valid") is True:
+    print("")
+    sys.exit(0)
+parts = []
+if not d.get("config_valid"):
+    fl = d.get("config_failures") or []
+    names = ",".join(str(x.get("file")) for x in fl[:3])
+    parts.append("配置 check 未通过 %d/%d%s"
+                 % (len(fl), d.get("config_checked", 0), (" (" + names + ")") if names else ""))
+if not d.get("unit_active"):
+    parts.append("systemd 单元 %s 未 active (状态: %s)" % (d.get("unit"), d.get("unit_status")))
+miss = d.get("ports_missing") or []
+if miss:
+    parts.append("配置声明的端口未在监听: %s" % ",".join(str(p) for p in miss))
+un = d.get("ports_unprobed") or []
+if un and parts:
+    parts.append("(另有端口无法判定: %s)" % ",".join(str(p) for p in un))
+print("; ".join(parts) or "未知原因")
+PY
+}
+
+# 日志: <安装根>/upgrade-history.jsonl，每次尝试一行，滚动保留最近 50 条。
+# 写临时文件再 rename，避免并发追加写出半行；坏行跳过（`永不清空` 指不主动清历史，
+# 不是把解析不了的行也供起来）。
+_journal_append() {  # $1=日志路径 $2=记录 JSON
+  python3 - "$1" "$2" "$UPGRADE_KEEP" <<'PY'
+import json, os, sys
+path, rec, keep = sys.argv[1], sys.argv[2], int(sys.argv[3])
+try:
+    obj = json.loads(rec)
+except Exception:
+    sys.exit(3)
+lines = []
+if os.path.isfile(path):
+    for ln in open(path, encoding="utf-8", errors="replace"):
+        ln = ln.strip()
+        if not ln:
+            continue
+        try:
+            json.loads(ln)
+            lines.append(ln)
+        except Exception:
+            continue
+lines.append(json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
+lines = lines[-keep:]
+tmp = os.path.join(os.path.dirname(path) or ".", ".upgrade-history.new.%d" % os.getpid())
+with open(tmp, "w", encoding="utf-8") as f:
+    f.write("\n".join(lines) + "\n")
+os.replace(tmp, path)
+PY
+}
+
+# 小工具: 由 k/v 拼一个 JSON 对象。v 前缀 j:=JSON literal，s:=字符串，无前缀=自动。
+_kv_json() {
+  python3 - "$@" <<'PY'
+import json, sys
+a = sys.argv[1:]
+out = {}
+for i in range(0, len(a) - 1, 2):
+    k, v = a[i], a[i + 1]
+    if v.startswith("j:"):
+        try: out[k] = json.loads(v[2:])
+        except Exception: out[k] = None
+    elif v.startswith("s:"):
+        out[k] = v[2:]
+    else:
+        try: out[k] = json.loads(v)
+        except Exception: out[k] = v
+print(json.dumps(out, ensure_ascii=False))
+PY
+}
+
+_upgrade_record() {  # ts from to state cause actor backup verify extra
+  python3 - "$@" <<'PY'
+import json, sys
+ts, frm, to, state, cause, actor, backup, verify, extra = \
+    (list(sys.argv[1:10]) + [""] * 9)[:9]
+def j(s):
+    if not s:
+        return None
+    try:
+        return json.loads(s)
+    except Exception:
+        return None
+rec = {}
+e = j(extra)
+if isinstance(e, dict):
+    rec.update(e)          # 附加字段（rolled_back_to / verify_after_rollback / restored …）
+# 契约字段最后写入: extra 里同名的键不许覆盖它们（cause 必须保留完整判据）
+rec.update({"ts": int(ts or 0), "from": frm or None, "to": to or None,
+            "state": state or "failed", "cause": cause or "",
+            "verify": j(verify), "backup": backup or None, "actor": actor or "cli"})
+print(json.dumps(rec, ensure_ascii=False, separators=(",", ":")))
+PY
+}
+
+_upgrade_data() {  # kernel from to state backup steps verify extra journal entry unit
+  python3 - "$@" <<'PY'
+import json, sys
+(kernel, frm, to, state, backup, steps, verify, extra, journal, entry, unit) = \
+    (list(sys.argv[1:12]) + [""] * 11)[:11]
+def j(s):
+    if not s:
+        return None
+    try:
+        return json.loads(s)
+    except Exception:
+        return None
+d = {"kernel": kernel or "sing-box", "from": frm or None, "to": to or None,
+     "state": state or "failed", "backup": backup or None,
+     "steps": j(steps) or [], "verify": j(verify), "journal": journal or None,
+     "unit": unit or None, "entry": entry or None}
+e = j(extra)
+if isinstance(e, dict):
+    d.update(e)
+print(json.dumps(d, ensure_ascii=False, separators=(",", ":")))
+PY
+}
+
+_upgrade_status_doc() {  # $1=journal $2=current $3=unit $4=历史条数
+  python3 - "$@" <<'PY'
+import json, os, sys
+path, cur, unit, n = (list(sys.argv[1:5]) + [""] * 4)[:4]
+n = int(n or 20)
+recs = []
+if path and os.path.isfile(path):
+    for ln in open(path, encoding="utf-8", errors="replace"):
+        ln = ln.strip()
+        if not ln:
+            continue
+        try:
+            recs.append(json.loads(ln))
+        except Exception:
+            continue
+print(json.dumps({"kernel": "sing-box", "current": cur or None,
+                  "unit": unit or None, "last": recs[-1] if recs else None,
+                  "history": recs[-n:], "journal": path or None}, ensure_ascii=False))
+PY
+}
+
+_upgrade_dryrun_data() {  # from to unit plan core_sh journal source reason
+  python3 - "$@" <<'PY'
+import json, sys
+frm, to, unit, plan, core_sh, journal, source, reason = \
+    (list(sys.argv[1:9]) + [""] * 8)[:8]
+print(json.dumps({
+    "kernel": "sing-box", "from": frm or None, "to": to or None,
+    "state": "dry_run", "can_upgrade": bool(to) and frm != to, "noop": frm == to,
+    "would_restart": [unit] if unit else [], "backup_dir": plan or None,
+    "entry": core_sh or None, "journal": journal or None,
+    "source": source or None, "reason": reason or "",
+    "steps": ["backup", "install", "restart", "verify"],
+}, ensure_ascii=False))
+PY
+}
+
+# 回滚 + 重启 + 再验一次，结果放全局 RV_*（供两条失败分支共用）
+# RV_ROK = 1 表示"还原动作本身没有出错"（_upgrade_restore 成功时返回 0，这里翻成正向标记）
+_upgrade_rollback_try() {  # $1=bdir $2=unitf $3=bin $4=cdir $5=hasunit
+  if _upgrade_restore "$1" "$2" "$3"; then RV_ROK=1; else RV_ROK=0; fi
+  _restart_unit
+  RV_JSON="$(_verify_snapshot "$3" "$4" "$UPGRADE_UNIT" "$UPGRADE_VERIFY_WAIT" "$5")"
+  RV_VER="$(_kernel_version "$3")"
+  return 0
+}
+
+cmd_server_upgrade() {
+  local to="" dry=0 st=0
+  while (( $# )); do
+    case "$1" in
+      --to)      _need_value --to "$#" "${2:-}"; to="$2"; shift 2 ;;
+      --dry-run) dry=1; shift ;;
+      --status)  st=1; shift ;;
+      --json)    shift ;;
+      *) _json_fail INVALID_ARGUMENT \
+           "未知参数: $1（用法: server upgrade [--to <ver>] [--dry-run] [--status] [--json]）" "null" 2 ;;
+    esac
+  done
+
+  [[ "$(detect_role)" == "client" ]] \
+    && _json_fail UNSUPPORTED "客户端角色不支持内核升级（server upgrade 只用于服务端）" "null" 3
+  # 动内核 = 动 systemd + 覆盖安装根，非 root 只会把机器留在半新状态；
+  # 与其"失败→回滚→回滚也失败"，不如在动手之前就拒绝（什么都不碰）。
+  (( ${EUID:-0} == 0 )) || _json_fail INTERNAL \
+    "内核升级需要 root 权限（当前 uid=${EUID:-?}），未做任何改动" \
+    '{"need":"root","changed":false}' 1
+
+  local journal="$ROOT/upgrade-history.jsonl"
+  local unit="$UPGRADE_UNIT"
+  local unitf; unitf="$(_upgrade_unit_file)"
+  local hasunit=0; [[ -f "$unitf" ]] && hasunit=1
+  local bin="" cur=""
+  bin="$(bin_path)" || bin=""
+  [[ -n "$bin" ]] && cur="$(_kernel_version "$bin")"
+
+  # ---- --status: 只读日志，不执行任何动作 ----
+  if (( st )); then
+    (( dry )) && _json_fail INVALID_ARGUMENT "--status 只读升级日志，不能与 --dry-run 同时使用" "null" 2
+    [[ -n "$to" ]] && _json_fail INVALID_ARGUMENT "--status 只读升级日志，不能与 --to 同时使用" "null" 2
+    emit "$(_upgrade_status_doc "$journal" "$cur" "$unit" "$UPGRADE_STATUS_N")" "ok"
+    return 0
+  fi
+
+  [[ -d "$ROOT/config" ]] || _json_fail UNSUPPORTED "未安装服务端组件（缺少 config/）" "null" 3
+  [[ -n "$bin" && -x "$bin" ]] || _json_fail DEPENDENCY_MISSING \
+    "未找到可执行的 sing-box 内核二进制（先安装内核再升级）" '{"missing":"sing-box"}' 7
+  local core_sh=""; core_sh="$(_core_sh)" || core_sh=""
+  [[ -n "$core_sh" ]] || _json_fail UNSUPPORTED \
+    "本机没有可用的非交互内核升级入口（缺 conf/core.sh）" \
+    '{"missing":"conf/core.sh","expected_entry":"bash conf/core.sh install <ver>"}' 3
+
+  local from; from="$(_kernel_version "$bin")"
+  [[ -n "$from" ]] || _json_fail DEPENDENCY_MISSING \
+    "无法读取当前内核版本（$bin version 无输出），拒绝在不知道现状时升级" "null" 7
+
+  # ---- 目标版本: --to 指定 / 否则查最新 stable ----
+  local source="argv"
+  if [[ -n "$to" ]]; then
+    to="${to#v}"; to="${to//[[:space:]]/}"
+    [[ "$to" =~ ^[0-9][0-9A-Za-z.+_-]*$ ]] \
+      || _json_fail INVALID_ARGUMENT "版本号不合法: $to（例: 1.14.1）" "null" 2
+  else
+    source="latest"
+    to="$(_latest_kernel_version)"
+    if [[ -z "$to" ]]; then
+      if (( dry )); then
+        emit "$(_upgrade_dryrun_data "$from" "" "$unit" "" "$core_sh" "$journal" "$source" \
+                "无法查询最新稳定版（网络/curl/jq 不可用），请用 --to 指定版本")" "dry-run"
+        return 0
+      fi
+      _json_fail DEPENDENCY_MISSING \
+        "无法查询最新稳定版内核（网络/curl/jq 不可用），请用 --to 指定版本" "null" 7
+    fi
+  fi
+  local cdir; cdir="$(cd "$ROOT/config" && pwd)"
+
+  # ---- --dry-run: 只报告能不能升、当前/目标、会重启什么，不动任何东西 ----
+  if (( dry )); then
+    local plan reason=""
+    plan="$(_upgrade_backup_dir "$from" "$to")"
+    [[ "$from" == "$to" ]] && reason="当前已是 $to"
+    emit "$(_upgrade_dryrun_data "$from" "$to" "$unit" "$plan" "$core_sh" "$journal" "$source" "$reason")" \
+      "dry-run"
+    return 0
+  fi
+
+  if [[ "$from" == "$to" ]]; then
+    emit "$(_upgrade_data sing-box "$from" "$to" "ok" "" '[]' "" \
+            "$(_kv_json noop j:true reason "s:当前已是目标版本 $to")" \
+            "$journal" "$core_sh" "$unit")" \
+      "当前已是 $to，无需升级"
+    return 0
+  fi
+
+  local actor ts bdir
+  actor="$(_upgrade_actor)"; ts="$(date +%s)"
+
+  # ---- 1) 备份（fail-closed: 备份不全就不升级）----
+  if ! bdir="$(_upgrade_backup "$bin" "$from" "$to" "$unitf" "$actor")" || [[ -z "$bdir" ]]; then
+    bdir=""
+    _journal_append "$journal" \
+      "$(_upgrade_record "$ts" "$from" "$to" "failed" \
+          "backup failed: 备份不完整, 已放弃升级(fail-closed)" "$actor" "" "" "")"
+    _json_fail INTERNAL "备份失败，未执行升级（fail-closed：没有完整备份就不动内核）" \
+      "$(_upgrade_data sing-box "$from" "$to" "failed" "" '["backup"]' "" \
+          "$(_kv_json cause s:backup)" "$journal" "$core_sh" "$unit")" 1
+  fi
+
+  # ---- 2) 升级（复用 core.sh install，非交互）----
+  local ilog="$ROOT/.upgrade-install.$$.log" irc=0
+  local -a icmd=(env SB_ROOT="$ROOT" SB_CONFIG_DIR="$ROOT/config" SB_OUT_DIR="$ROOT/out" \
+                 SB_BIN="$bin" SB_SERVICE="$unit" bash "$core_sh" install "$to")
+  command -v timeout >/dev/null 2>&1 && icmd=(timeout "$UPGRADE_INSTALL_TIMEOUT" "${icmd[@]}")
+  ( cd "$ROOT" && exec "${icmd[@]}" ) </dev/null >"$ilog" 2>&1 || irc=$?
+  local itail; itail="$(tail -c 600 "$ilog" 2>/dev/null | tr '\n' ' ' | tr -s ' ' | cut -c1-400)"
+  rm -f "$ilog"
+  (( irc == 124 )) && itail="安装超时(>${UPGRADE_INSTALL_TIMEOUT}s) $itail"
+  local now; now="$(_kernel_version "$bin")"
+
+  # ---- 升级没落地 / 中途失败：现场恢复 + 验证，绝不把"没升成"说成"升成了" ----
+  if (( irc != 0 )) || [[ "$now" != "$to" ]]; then
+    local icause="core.sh install 未完成 (rc=$irc, 当前版本=${now:-未知}, 目标 $to)"
+    [[ -n "$itail" ]] && icause="$icause: $itail"
+    _upgrade_rollback_try "$bdir" "$unitf" "$bin" "$cdir" "$hasunit"
+    local rvj="${RV_JSON:-null}" rver="${RV_VER:-}"
+    if (( RV_ROK )) && _verify_ok "$rvj"; then
+      _journal_append "$journal" \
+        "$(_upgrade_record "$ts" "$from" "$to" "failed" "$icause; 现场已恢复" \
+            "$actor" "$bdir" "$rvj" "$(_kv_json cause s:install restored j:true)")"
+      _json_fail DEPENDENCY_MISSING \
+        "升级未完成（下载/安装失败：$icause），现场已恢复：${rver:-$from} 仍在运行，本次没有升成" \
+        "$(_upgrade_data sing-box "$from" "$to" "failed" "$bdir" \
+            '["backup","install","restore","verify"]' "$rvj" \
+            "$(_kv_json cause s:install restored j:true)" "$journal" "$core_sh" "$unit")" 7
+    fi
+    local rcause; rcause="$(_verify_cause "$rvj")"
+    [[ -n "${RESTORE_ERR:-}" ]] && rcause="${rcause:+$rcause; }还原错误: ${RESTORE_ERR%; }"
+    [[ -z "$rcause" ]] && rcause="还原动作未完整执行"
+    _journal_append "$journal" \
+      "$(_upgrade_record "$ts" "$from" "$to" "failed" "$icause; 恢复失败: $rcause" \
+          "$actor" "$bdir" "$rvj" "$(_kv_json cause s:upgrade restored j:false restore_errors "s:${RESTORE_ERR%; }")")"
+    _json_fail ROLLBACK_FAILED \
+      "升级失败且现场未能恢复（$rcause），需要人工介入：备份在 $bdir，可手工拷回后 systemctl restart $unit。本次故障由升级导致" \
+      "$(_upgrade_data sing-box "$from" "$to" "failed" "$bdir" \
+          '["backup","install","restore","verify"]' "$rvj" \
+          "$(_kv_json cause s:upgrade restored j:false restore_errors "s:${RESTORE_ERR%; }")" "$journal" "$core_sh" "$unit")" 1
+  fi
+
+  # ---- 3) 重启 + 验证（真实状态）----
+  _restart_unit
+  local vj; vj="$(_verify_snapshot "$bin" "$cdir" "$unit" "$UPGRADE_VERIFY_WAIT" "$hasunit")"
+  if _verify_ok "$vj"; then
+    _journal_append "$journal" \
+      "$(_upgrade_record "$ts" "$from" "$to" "ok" "" "$actor" "$bdir" "$vj" "")"
+    # 没有 systemd 单元时不能顺口说"单元 active"（N 场景）—— 按 verify 的实际口径写
+    local ucheck okmsg
+    ucheck="$(python3 -c 'import json,sys
+try: print(json.loads(sys.argv[1]).get("unit_check","") or "")
+except Exception: print("")' "$vj")"
+    okmsg="已升级到 $to（$from → $to）：systemd 单元 active、配置声明的端口在听、配置 check 通过"
+    if [[ "$ucheck" == "not_applicable" ]]; then
+      okmsg="已升级到 $to（$from → $to）：本机无 systemd 单元（跳过单元检查）、配置声明的端口在听、配置 check 通过"
+    fi
+    emit "$(_upgrade_data sing-box "$from" "$to" "ok" "$bdir" \
+            '["backup","install","restart","verify"]' "$vj" \
+            "$(_kv_json cause j:null)" "$journal" "$core_sh" "$unit")" "$okmsg"
+    return 0
+  fi
+
+  # ---- 4) 验证不过 → 回滚 → 再验一次 ----
+  local upcause; upcause="$(_verify_cause "$vj")"
+  _upgrade_rollback_try "$bdir" "$unitf" "$bin" "$cdir" "$hasunit"
+  local rvj="${RV_JSON:-null}" rver="${RV_VER:-}"
+  if (( RV_ROK )) && _verify_ok "$rvj"; then
+    _journal_append "$journal" \
+      "$(_upgrade_record "$ts" "$from" "$to" "rolled_back" "upgrade: $upcause" \
+          "$actor" "$bdir" "$vj" \
+          "$(_kv_json cause s:upgrade rolled_back_to "s:${rver:-$from}" \
+              verify_after_rollback "j:$rvj")")"
+    # message 三件事: ①已回滚到 <旧版本> ②本次故障由升级导致 ③哪项没过
+    _json_fail ROLLED_BACK \
+      "升级到 $to 后服务未通过验证，已回滚到 ${rver:-$from}；本次故障由升级导致（升级后 $upcause）" \
+      "$(_upgrade_data sing-box "$from" "$to" "rolled_back" "$bdir" \
+          '["backup","install","restart","verify","rollback","restart_after_rollback","verify_after_rollback"]' \
+          "$vj" \
+          "$(_kv_json cause s:upgrade rolled_back_to "s:${rver:-$from}" \
+              verify_after_rollback "j:$rvj")" \
+          "$journal" "$core_sh" "$unit")" 1
+  fi
+  local rcause; rcause="$(_verify_cause "$rvj")"
+  [[ -n "${RESTORE_ERR:-}" ]] && rcause="${rcause:+$rcause; }还原错误: ${RESTORE_ERR%; }"
+  [[ -z "$rcause" ]] && rcause="还原动作未完整执行（详见升级日志）"
+  _journal_append "$journal" \
+    "$(_upgrade_record "$ts" "$from" "$to" "failed" \
+        "upgrade: $upcause; rollback failed: $rcause" "$actor" "$bdir" "$rvj" \
+        "$(_kv_json cause s:upgrade rollback_ok j:false \
+            verify_after_rollback "j:$rvj")")"
+  _json_fail ROLLBACK_FAILED \
+    "回滚后服务仍不可用（$rcause），需要人工介入：已还原备份 $bdir 仍未恢复，请手工检查 journalctl -u $unit。本次故障由升级导致" \
+    "$(_upgrade_data sing-box "$from" "$to" "failed" "$bdir" \
+        '["backup","install","restart","verify","rollback","restart_after_rollback","verify_after_rollback"]' \
+        "$vj" \
+        "$(_kv_json cause s:upgrade rollback_ok j:false version_after_rollback "s:${rver:-}" \
+            restore_errors "s:${RESTORE_ERR%; }" verify_after_rollback "j:$rvj")" \
+        "$journal" "$core_sh" "$unit")" 1
+}
+
 # ------------------------------------------------------------------ 分发
 CMD="${1:-}"; shift || true
 
@@ -949,6 +1699,7 @@ case "$CMD" in
       nodes)  cmd_server_nodes ;;
       config) cmd_server_config "$@" ;;
       node)   cmd_server_node "$@" ;;
+      upgrade) cmd_server_upgrade "$@" ;;
       "")     _json_fail INVALID_ARGUMENT "缺少 server 子命令" "null" 2 ;;
       *)      _json_fail UNSUPPORTED "server $sub 未实现" "null" 3 ;;
     esac ;;
