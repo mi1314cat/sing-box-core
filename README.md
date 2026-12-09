@@ -2,6 +2,8 @@
 
 个人 sing-box 核心管理面板：**服务端节点管理 + 客户端配置生成 + 分享链接（限次/一次性授权）**。
 
+> 深入文档：[项目与仓库地图](docs/PROJECT.md) · [PCC 集成与 kctl 契约](docs/PCC-INTEGRATION.md) · [维护者手册](docs/MAINTAINER.md)
+
 
 - **一个统一 systemd 服务**，绝不为协议开独立服务；多协议节点通过 sing-box `-C` 多文件合并加载。
 - **11 个协议模块（含 Snell）+ 35 个预置方案**（协议 × TLS 模式 × 传输的常用组合），建节点时选编号即可。
