@@ -6,6 +6,9 @@
 #   bash core.sh install <ver> pre 安装 pre-release（如 1.15.0-alpha.6）
 #   bash core.sh update           更新（已最新则跳过）
 #   bash core.sh status           当前/最新版本
+#   bash core.sh stats status     clash_api 用量片段是否开启（只读）
+#   bash core.sh stats enable     写 config/00-clash-api.json（127.0.0.1:19003，幂等）
+#   bash core.sh stats disable    删该片段（幂等，不动任何节点片段）
 #   bash core.sh uninstall        卸载
 # 所有操作事务化：备份 → 下载校验 → 新内核对现有配置 check → 替换 → 失败回滚
 # ==============================================================
@@ -190,6 +193,98 @@ do_update() {
     fi
 }
 
+# ==============================================================
+# clash_api 统计片段（用量接入 · 默认关闭）
+# --------------------------------------------------------------
+# 事实（实测，不许美化）：
+#   * 本构建**没有编译** `with_v2ray_api`，`experimental.v2ray_api` 一开就 FATAL，
+#     所以**拿不到 per-inbound / 单节点计数**；
+#   * 能给的只有 `experimental.clash_api`：`GET /traffic`（整机瞬时速率）与
+#     `GET /connections`（整机累计 uploadTotal/downloadTotal），粒度 = aggregate。
+#
+# 因此这里只做一件事：往配置目录写一个**独立片段** 00-clash-api.json，
+#   {"experimental":{"clash_api":{"external_controller":"127.0.0.1:19003"}}}
+#   * 只绑回环 —— clash_api 没有强鉴权（拿到端口=能控制内核），绝不允许 0.0.0.0；
+#   * 独立文件 = disable 只删它一个，**不需要**碰任何节点片段；
+#   * 固定高位端口 19003，与节点端口不冲突（xray 19001 / hy2 19002 是别家的）。
+#
+# 片段是"工具产物"：面板/节点脚本从不写 config/00-*.json 的 experimental，
+# 所以它不会被节点重生成覆盖；但 `batch.sh` 的全量重生成会清空 config/*.json，
+# 那种情况下重跑 `kctl.sh server stats enable` 即可（幂等）。
+# ==============================================================
+SB_STATS_FILE="${SB_STATS_FILE:-00-clash-api.json}"
+SB_STATS_CONTROLLER="${SB_STATS_CONTROLLER:-127.0.0.1:19003}"
+
+stats_fragment_path() { printf '%s/%s' "$SB_CONFIG_DIR" "$SB_STATS_FILE"; }
+
+# 只接受 127.0.0.1:<1-65535>。写成函数而不是内联正则，是为了让
+# "绑定地址"这条红线只有一处判定（kctl 侧也调它）。
+stats_controller_ok() { # <host:port>
+    [[ "${1:-}" =~ ^127\.0\.0\.1:([0-9]{1,5})$ ]] || return 1
+    local port="${BASH_REMATCH[1]}"
+    (( 10#${port} >= 1 && 10#${port} <= 65535 )) || return 1
+    return 0
+}
+
+stats_controller_port() { printf '%s' "${SB_STATS_CONTROLLER##*:}"; }
+
+stats_fragment_json() {
+    printf '{"experimental":{"clash_api":{"external_controller":"%s"}}}' "$SB_STATS_CONTROLLER"
+}
+
+stats_enabled() { [[ -f "$(stats_fragment_path)" ]]; }
+
+# 片段内容是否就是本工具写的那一份（用于 status 的"真的是我们的开关吗"判定）
+stats_fragment_matches() {
+    local f; f="$(stats_fragment_path)"
+    [[ -f "$f" ]] || return 1
+    [[ "$(tr -d '[:space:]' < "$f" 2>/dev/null)" == "$(stats_fragment_json)" ]]
+}
+
+stats_write_fragment() { # 幂等；写临时文件 + rename，不留半截 JSON
+    stats_controller_ok "$SB_STATS_CONTROLLER" || {
+        print_error "拒绝非回环地址: $SB_STATS_CONTROLLER（只允许 127.0.0.1:<port>）"
+        return 1
+    }
+    local f want tmp; f="$(stats_fragment_path)"; want="$(stats_fragment_json)"
+    if stats_fragment_matches; then
+        print_info "clash_api 片段已存在且内容一致，保持不动: $f"
+        return 0
+    fi
+    mkdir -p "$SB_CONFIG_DIR" 2>/dev/null || { print_error "配置目录不存在: $SB_CONFIG_DIR"; return 1; }
+    # 同名但不是我们写的形态: 先留一份旁站备份（.json.bak.* 不参与 -C 合并），
+    # 再覆盖 —— 不静默毁掉别人手写的文件。
+    if [[ -f "$f" ]]; then
+        local bak="$f.bak.$(date +%s)"
+        cp -a "$f" "$bak" 2>/dev/null || { print_error "备份既有片段失败: $f"; return 1; }
+        print_warn "既有片段内容与本工具口径不同，已备份到 $bak 后重写"
+    fi
+    tmp="$f.tmp.$$"
+    printf '%s\n' "$want" > "$tmp" || { rm -f "$tmp"; print_error "写片段失败: $tmp"; return 1; }
+    chmod 644 "$tmp" 2>/dev/null
+    mv -f "$tmp" "$f" || { rm -f "$tmp"; print_error "落盘片段失败: $f"; return 1; }
+    print_ok "已写入 clash_api 片段: $f（$SB_STATS_CONTROLLER，仅回环）"
+}
+
+stats_remove_fragment() { # 幂等；只删本工具那一个文件
+    local f; f="$(stats_fragment_path)"
+    [[ -f "$f" ]] || { print_info "clash_api 片段不存在（已处于关闭状态）: $f"; return 0; }
+    rm -f "$f" || { print_error "删除片段失败: $f"; return 1; }
+    print_ok "已删除 clash_api 片段: $f"
+}
+
+stats_show() { # 人类可读（kctl 有 --json，面板不用看这个）
+    if stats_fragment_matches; then
+        print_info "用量统计: 已开启 → http://$SB_STATS_CONTROLLER （片段 $(stats_fragment_path)）"
+    elif stats_enabled; then
+        print_warn "用量统计: 片段存在但内容不是本工具口径 → $(stats_fragment_path)"
+    else
+        print_info "用量统计: 未开启（默认关闭），片段 $(stats_fragment_path) 不存在"
+    fi
+    print_info "粒度: aggregate（本构建未编译 with_v2ray_api，拿不到分入口/单节点计数）"
+    print_info "取数: GET /traffic（整机速率）、GET /connections（整机累计）"
+}
+
 do_uninstall() {
     print_warn "将停止并卸载 sing-box 内核与 service（保留配置目录）"
       # 明确说清这一步**不**做什么 —— 之前只提示"保留配置", 用户容易以为
@@ -234,6 +329,18 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
         status)      core_status ;;
         service)     install_service ;;
         uninstall)   do_uninstall ;;
+        # 用量统计（clash_api 片段）: 只碰 config/00-clash-api.json 一个文件。
+        # 校验/重启/端口复查由 kctl.sh server stats 负责编排（这里只管文件）。
+        stats)
+            _stats_rc=0
+            case "${2:-status}" in
+                enable)  stats_write_fragment || _stats_rc=$? ;;
+                disable) stats_remove_fragment || _stats_rc=$? ;;
+                status)  stats_show ;;
+                *)       print_error "用法: core.sh stats {enable|disable|status}"; _stats_rc=2 ;;
+            esac
+            exit "$_stats_rc"
+            ;;
         *)           core_status ;;
     esac
 fi

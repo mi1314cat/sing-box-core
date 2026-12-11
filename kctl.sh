@@ -27,6 +27,13 @@
 #                                 --proto ∈ vless|trojan|shadowsocks|hysteria2|tuic|anytls（按协议各一张表）
 #   kctl.sh server node remove --name <tag> [--json]
 #                                 按 tag 删节点（非交互）；tag 不存在 → NOT_FOUND(4)
+#   kctl.sh server stats enable|disable|status [--json]
+#                                 用量统计开关（R3 契约 §2.1）：默认关闭；enable 写
+#                                 config/00-clash-api.json（127.0.0.1:19003，仅回环）
+#                                 + sing-box check + 重启 + 复查端口；disable 只删该片段。
+#                                 内核事实：本构建未编译 with_v2ray_api，因此
+#                                 granularity=aggregate（clash_api 只有整机聚合，
+#                                 /traffic 给速率、/connections 给整机累计）。
 #   kctl.sh server upgrade [--to <ver>] [--dry-run] [--status] [--json]
 #                                 （备份 → 升级 → 验证 → 失败自动回滚 → 日志）
 #   kctl.sh service status|start|stop|restart [--json]
@@ -262,12 +269,26 @@ cmd_capabilities() {
       else uprr="未找到 conf/core.sh（没有可用的非交互内核升级入口）"; fi
     fi
   fi
+  # server.stats（用量接入 R3-B3）: 需要 服务端组件 + config/ + 可执行内核 + conf/core.sh
+  # （片段写在 core.sh 的 stats_write_fragment 里）。缺一个就 supported=false ——
+  # 否则面板会拿到一个必然失败的命令。
+  # granularity/format 是**内核事实**，与是否开启无关：本构建未编译 with_v2ray_api，
+  # clash_api 只能给整机聚合，per-inbound 计数不存在。
+  local stok="false" strr="未安装服务端组件"
+  if [[ "$srv" == "true" && -d "$ROOT/config" ]]; then
+    strr="未找到可执行的 sing-box 内核二进制"
+    _bin="$(bin_path)" || _bin="$ROOT/sing-box"
+    if [[ -x "$_bin" ]]; then
+      if [[ -n "$(_core_sh)" ]]; then stok="true"; strr=""
+      else strr="未找到 conf/core.sh（clash_api 片段的读写在里面）"; fi
+    fi
+  fi
   emit "$(python3 - "$role" "$imp" "$list" "$rem" "$srv" "$SCHEMA" "$CLIENT_ROOT_DIR" \
             "$cr" "$crr" "$crp" "$vok" "$vrr" "$eok" "$err" "$upok" "$uprr" "$sc" "$scr" \
-            "$rmok" "$rmrr" <<'PY'
+            "$rmok" "$rmrr" "$stok" "$strr" <<'PY'
 import json, sys
 (role, imp, lst, rem, srv, schema, croot, cr, crr, crp,
- vok, vrr, eok, err, upok, uprr, sc, scr, rmok, rmrr) = sys.argv[1:21]
+ vok, vrr, eok, err, upok, uprr, sc, scr, rmok, rmrr, stok, strr) = sys.argv[1:23]
 b = (lambda s: s == "true")
 crp = json.loads(crp) if crp else []
 print(json.dumps({
@@ -380,6 +401,27 @@ print(json.dumps({
                                  if b(eok) else
                                  {"supported": False,
                                   "reason": err or "未安装服务端组件（缺少 config/）"}),
+    # 用量接入（R3-CONTRACT §2.1 / §2.4）: 默认关闭；enable 才写 config/00-clash-api.json。
+    # granularity/format 是内核事实（本构建未编译 with_v2ray_api），与是否开启无关，
+    # 所以即使 supported=false 也照实给出——前端不需要猜。
+    "server.stats": ({"supported": True, "since": 3,
+                      "modes": ["enable", "disable", "status"],
+                      "default": "disabled",
+                      "endpoint": "http://127.0.0.1:19003",
+                      "bind": "127.0.0.1（仅回环；clash_api 无强鉴权）",
+                      "granularity": "aggregate",
+                      "format": "clash-api",
+                      "secret_file": None,
+                      "config_ref": "config/00-clash-api.json",
+                      "reads": ["GET /traffic（整机瞬时速率, 字节/秒）",
+                                "GET /connections（整机累计 uploadTotal/downloadTotal, 字节）"],
+                      "per_inbound": False,
+                      "note": "本构建未编译 with_v2ray_api，clash_api 只能给整机聚合（拿不到分入口/单节点计数）",
+                      "argv": ["--json"]}
+                     if b(stok) else
+                     {"supported": False,
+                      "granularity": "aggregate", "format": "clash-api",
+                      "reason": strr}),
     "service.control":    {"supported": True, "since": 1},
   },
   "prefix": {"client": "SB_SUBS_PREFIX", "server": "SB_SERVER_NAME"},
@@ -767,6 +809,382 @@ PY
     return 0
   fi
   _json_fail INVALID_CONFIG "配置校验失败: ${nfail} 个文件未通过 sing-box check" "$out" 1
+}
+
+# ------------------------------------------------------------------ server stats
+# 契约：R3-CONTRACT.md §2.1 / §2.4（B3 sing-box）。
+#
+#   kctl.sh server stats enable  --json   幂等；写片段 + check + 重启 + 复查端口
+#   kctl.sh server stats disable --json   幂等；删片段 + check + 重启 + 复查端口
+#   kctl.sh server stats status  --json   只读（不写、不重启、不跑内核）
+#
+# 回执 data 固定 7 键（enabled/endpoint/granularity/format/secret_file/config_ref/reason），
+# 外加**只增不改**的观测键（listening/unit/unit_state/units/notes）。
+#
+# 内核事实（不许美化）：本构建**未编译 with_v2ray_api** → 没有 per-inbound 计数，
+# clash_api 只能给整机聚合。granularity 恒为 "aggregate"；endpoint 是 /traffic
+# 与 /connections 的基址，不是"某个节点的读数"。
+#
+# 文件只有一份：config/00-clash-api.json。写/删都在 conf/core.sh 的 stats_*
+# 函数里；本文件只做"参数校验 → 调 core.sh → check → 重启 → 复查 → 出 JSON"。
+SB_STATS_FILE="00-clash-api.json"
+SB_STATS_CONTROLLER="127.0.0.1:19003"
+STATS_WAIT="${KCTL_STATS_WAIT:-10}"        # 重启后等端口变化的最大秒数
+_AGG_NOTE='本构建未编译 with_v2ray_api，clash_api 只能给整机聚合（拿不到分入口/单节点计数）'
+
+_stats_conf_dir() {  # 协议模块目录（与 _node_conf_dir 同口径：部署 conf/ 优先）
+  local c
+  for c in "$ROOT/conf" "$ROOT/src/conf"; do
+    [[ -f "$c/lib.sh" ]] && { printf '%s' "$c"; return 0; }
+  done
+  printf '%s' "$ROOT/conf"
+}
+
+_stats_unit() {
+  local u="${SB_SERVICE:-sing-box}"
+  [[ "$u" == *.service ]] || u="$u.service"
+  printf '%s' "$u"
+}
+
+# 本机有没有这个 systemd 单元。沙箱/非 systemd 布局下为 false：那时不做重启，
+# 也不拿"端口必须在听"去判失败（否则纯文件级测试全是假红）。
+_stats_unit_known() {
+  command -v systemctl >/dev/null 2>&1 || return 1
+  local st
+  st="$(systemctl show -p LoadState "$(_stats_unit)" 2>/dev/null)"
+  [[ "$st" == *"LoadState=loaded"* ]]
+}
+
+_stats_unit_state() {
+  _stats_unit_known || { printf 'not_applicable'; return 0; }
+  local s
+  s="$(systemctl is-active "$(_stats_unit)" 2>/dev/null | head -1)"
+  printf '%s' "${s:-unknown}"
+}
+
+# 端口是否真的在听：直接对 127.0.0.1:<port> 做 TCP 握手。
+# （clash_api 是 TCP；connect 成功 = 有东西在听，比 grep ss 的列更少误判。）
+_stats_port_open() {  # $1=port -> rc 0 = open
+  python3 - "$1" <<'PY'
+import socket, sys
+try:
+    port = int(sys.argv[1])
+except Exception:
+    sys.exit(2)
+try:
+    c = socket.create_connection(("127.0.0.1", port), timeout=1.0)
+    c.close()
+except Exception:
+    sys.exit(1)
+PY
+}
+
+# 重启：走 lib.sh 的 sb_reload（先 check 再 restart，与面板/删节点同一份逻辑）。
+# 输出全部进日志再脱色，避免 ANSI 序列污染 JSON。
+# rc: 0 成功 / 1 失败 / 2 本机无 systemd 单元（跳过）
+_stats_reload() {  # $1=日志文件
+  local log="$1" confdir bin
+  _stats_unit_known || return 2
+  confdir="$(_stats_conf_dir)"
+  bin="$(bin_path)" || bin="$ROOT/sing-box"
+  ( cd "$ROOT" && env -i PATH="$PATH" HOME="${HOME:-/root}" \
+      SB_ROOT="$ROOT" SB_CONFIG_DIR="$ROOT/config" SB_OUT_DIR="$ROOT/out" \
+      SB_BACKUP_DIR="$ROOT/backup" SB_BIN="$bin" SB_SERVICE="$(_stats_unit)" \
+      bash -c 'source "$1/lib.sh" >/dev/null 2>&1 && sb_reload' _ "$confdir" ) \
+    </dev/null >"$log" 2>&1
+}
+
+_stats_log_tail() {  # $1=日志文件
+  sed -e 's/\x1b\[[0-9;]*m//g' "$1" 2>/dev/null | tr -d '\r' \
+    | grep -v '^$' | tail -3 | tr '\n' ' ' | cut -c1-300
+}
+
+# 等端口变成期望状态（最多 $STATS_WAIT 秒）。$2 = open|closed
+_stats_wait_port() {  # $1=port $2=open|closed
+  local port="$1" want="$2" i=0
+  while (( i <= STATS_WAIT )); do
+    if _stats_port_open "$port"; then
+      [[ "$want" == "open" ]] && return 0
+    else
+      [[ "$want" == "closed" ]] && return 0
+    fi
+    sleep 1; i=$(( i + 1 ))
+  done
+  [[ "$want" == "open" ]] && return 1
+  # closed 的最终判定：再问一次，避免"刚好在这一秒关了"被算成失败
+  _stats_port_open "$port" && return 1
+  return 0
+}
+
+# config/*.json 的持有文件 sha 汇总（**排除**本工具的片段）。
+# 用途：enable/disable 全程断言"一个节点片段都没被碰过"。
+# 输出: "<n> 个文件 sha256:<总哈希>"
+_stats_node_sha() {
+  local f cdir="$ROOT/config"
+  local -a files=()
+  for f in "$cdir"/*.json; do
+    [[ -f "$f" ]] || continue
+    [[ "$(basename "$f")" == "$SB_STATS_FILE" ]] && continue
+    files+=("$f")
+  done
+  (( ${#files[@]} )) || { printf '0 个文件 sha256:-'; return 0; }
+  local sum
+  sum="$(cd "$cdir" && LC_ALL=C ls -1 *.json 2>/dev/null | grep -vx "$SB_STATS_FILE" \
+        | while read -r n; do printf '%s  %s\n' "$(sha256sum "$n" | awk '{print $1}')" "$n"; done \
+        | sha256sum | awk '{print $1}')"
+  printf '%s 个文件 sha256:%s' "${#files[@]}" "$sum"
+}
+
+_stats_config_ref() { printf '%s/config/%s' "$ROOT" "$SB_STATS_FILE"; }
+_stats_endpoint() { printf 'http://%s' "$SB_STATS_CONTROLLER"; }
+
+# 公共数据体。$1=enabled(true/false) $2=listening(true/false/null) $3=reason
+_stats_data() {
+  python3 - "$1" "$2" "${3:-}" "$(_stats_config_ref)" \
+           "$(_stats_endpoint)" "$(_stats_unit)" "$(_stats_unit_state)" <<'PY'
+import json, sys
+enabled, listening, reason, cref, ep, unit, ustate = (list(sys.argv[1:8]) + [""]*7)[:7]
+def tri(v):
+    return True if v == "true" else (False if v == "false" else None)
+print(json.dumps({
+    "enabled": enabled == "true",
+    "endpoint": ep if enabled == "true" else None,
+    "granularity": "aggregate",
+    "format": "clash-api",
+    # clash_api 没有 secret 概念，本片段也没配 secret —— 如实给 null，
+    # 不给一个假路径让调用方去读。
+    "secret_file": None,
+    "config_ref": cref,
+    "reason": reason or None,
+    # ---- 只增不改的观测键 ----
+    "listening": tri(listening),
+    "unit": unit,
+    "unit_state": ustate,
+    # 单位与口径写进回执，前端别猜
+    "units": {
+        "traffic": "bytes/second（GET /traffic 的 up/down 是整机瞬时速率）",
+        "connections_total": "bytes（GET /connections 的 uploadTotal/downloadTotal 是整机自进程启动累计）",
+    },
+    "notes": [
+        "本构建未编译 with_v2ray_api，clash_api 只能给整机聚合（拿不到分入口/单节点计数）",
+        "取数: GET %s/traffic 与 GET %s/connections" % (ep, ep),
+        "只绑回环 127.0.0.1:19003；clash_api 无强鉴权，不要暴露到 0.0.0.0",
+    ],
+}, ensure_ascii=False))
+PY
+}
+
+cmd_server_stats() {
+  local sub="${1:-}"; shift || true
+  case "$sub" in
+    enable|disable|status) ;;
+    "") _json_fail INVALID_ARGUMENT "缺少 server stats 子命令 (enable|disable|status)" "null" 2 ;;
+    *)  _json_fail UNSUPPORTED "server stats $sub 未实现" "null" 3 ;;
+  esac
+  while (( $# )); do
+    case "$1" in
+      --json) shift ;;
+      *) _json_fail INVALID_ARGUMENT "未知参数: $1（用法: server stats $sub [--json]）" "null" 2 ;;
+    esac
+  done
+
+  # ---- 依赖门控：与 capabilities.server.stats 用同一套判据 ----
+  [[ -d "$ROOT/config" ]] || _json_fail UNSUPPORTED "未安装服务端组件（缺少 config/）" "null" 3
+  local bin; bin="$(bin_path)" || bin="$ROOT/sing-box"
+  local core_sh; core_sh="$(_core_sh)" || core_sh=""
+  local cdir; cdir="$(cd "$ROOT/config" && pwd)"
+  local frag="$cdir/$SB_STATS_FILE"
+  local port="${SB_STATS_CONTROLLER##*:}"
+
+  # ================= status（只读：不写文件、不重启、不跑内核）=================
+  if [[ "$sub" == "status" ]]; then
+    local enabled="false" listening="null" reason="" norm=""
+    if [[ -f "$frag" ]]; then
+      norm="$(tr -d '[:space:]' < "$frag" 2>/dev/null)"
+      if [[ "$norm" == "{\"experimental\":{\"clash_api\":{\"external_controller\":\"$SB_STATS_CONTROLLER\"}}}" ]]; then
+        enabled="true"
+        if _stats_port_open "$port"; then listening="true"; else listening="false"; fi
+      else
+        reason="片段 $SB_STATS_FILE 存在但内容不是本工具写入的形态（缺 experimental.clash_api.external_controller=$SB_STATS_CONTROLLER），不计为已开启；执行 server stats enable 会先备份再重写"
+      fi
+    else
+      reason="未开启（默认关闭）：config/$SB_STATS_FILE 不存在；执行 kctl.sh server stats enable 可开启（只绑 127.0.0.1:19003）"
+    fi
+    local smsg
+    if [[ "$enabled" == "true" ]]; then smsg="已开启 → $(_stats_endpoint)"; else smsg="未开启"; fi
+    emit "$(_stats_data "$enabled" "$listening" "$reason")" \
+      "sing-box 用量统计: $smsg；$_AGG_NOTE"
+    return 0
+  fi
+
+  [[ -x "$bin" ]] || _json_fail UNSUPPORTED "未找到可执行的 sing-box 内核二进制（先安装内核）: $bin" "null" 3
+  [[ -n "$core_sh" ]] || _json_fail UNSUPPORTED "未找到 conf/core.sh（片段的读写在里面）" "null" 3
+
+  local sha_before; sha_before="$(_stats_node_sha)"
+  local tmph; tmph="$(mktemp)" || _json_fail INTERNAL "mktemp 失败" "null" 1
+
+  # ================= disable =================
+  if [[ "$sub" == "disable" ]]; then
+    if [[ ! -f "$frag" ]]; then
+      # 幂等：本来就没开 → 成功返回，且**不重启**（没动配置就不该断流）
+      rm -f "$tmph"
+      emit "$(_stats_data false null "")" \
+        "sing-box 用量统计已是关闭状态（片段不存在：未重启、未改动任何配置）；$_AGG_NOTE"
+      return 0
+    fi
+    env -i PATH="$PATH" HOME="${HOME:-/root}" SB_ROOT="$ROOT" SB_CONFIG_DIR="$cdir" \
+      SB_STATS_FILE="$SB_STATS_FILE" SB_STATS_CONTROLLER="$SB_STATS_CONTROLLER" \
+      bash "$core_sh" stats disable </dev/null >"$tmph" 2>&1
+    local rc=$?
+    if (( rc != 0 )); then
+      local t; t="$(_stats_log_tail "$tmph")"; rm -f "$tmph"
+      _json_fail INTERNAL "删除片段失败 (exit=$rc): $t" "{\"config_ref\":\"$(_stats_config_ref)\"}" 1
+    fi
+    rm -f "$tmph"
+
+    # 删完仍须过整目录 check（片段删错了会让 check 红 → 立刻报出来）
+    local cout crc=0
+    cout="$("$bin" check -D "$ROOT" -C "$cdir" 2>&1)" || crc=$?
+    if (( crc != 0 )); then
+      _json_fail INVALID_CONFIG \
+        "删除片段后 sing-box check 失败 (rc=$crc)：$(printf '%s' "$cout" | tail -5 | tr '\n' ' ')" \
+        "{\"config_ref\":\"$(_stats_config_ref)\"}" 1
+    fi
+
+    local rlog; rlog="$(mktemp)"
+    local rrc=0; _stats_reload "$rlog" || rrc=$?
+    local rtail; rtail="$(_stats_log_tail "$rlog")"; rm -f "$rlog"
+    local svc="restarted" listening="null" port_closed="false"
+    if (( rrc == 2 )); then
+      svc="not_applicable"
+    elif (( rrc != 0 )); then
+      _json_fail INTERNAL "片段已删除但重启失败 (exit=$rrc): $rtail" \
+        "{\"config_ref\":\"$(_stats_config_ref)\"}" 1
+    fi
+    if _stats_wait_port "$port" closed; then
+      port_closed="true"; listening="false"
+    else
+      listening="true"
+    fi
+    local sha_after; sha_after="$(_stats_node_sha)"
+    local same="true"; [[ "$sha_before" == "$sha_after" ]] || same="false"
+    local data
+    data="$(python3 - "$(_stats_data false "$listening" "")" "$svc" "$port_closed" "$same" \
+                    "$sha_before" "$sha_after" <<'PY'
+import json, sys
+base = json.loads(sys.argv[1])
+base.update({"service": sys.argv[2], "port_closed": sys.argv[3] == "true",
+             "node_fragments_unchanged": sys.argv[4] == "true",
+             "node_fragments_sha_before": sys.argv[5],
+             "node_fragments_sha_after": sys.argv[6]})
+print(json.dumps(base, ensure_ascii=False))
+PY
+)"
+    local msg="已关闭 sing-box 用量统计：片段已删除、sing-box check rc=0"
+    (( rrc == 2 )) && msg="$msg（本机无 systemd 单元，跳过重启）"
+    if [[ "$port_closed" == "true" ]]; then msg="$msg、端口 $port 已关闭"
+    else msg="$msg、⚠ 端口 $port 仍在监听"; fi
+    [[ "$same" == "true" ]] || msg="$msg、⚠ 节点片段发生了变化"
+    emit "$data" "$msg；$_AGG_NOTE"
+    return 0
+  fi
+
+  # ================= enable =================
+  if [[ -f "$frag" ]]; then
+    # 幂等：已是目标形态就不重写；但仍复查端口，避免"文件在、进程没起"
+    local listening="null"
+    if _stats_port_open "$port"; then listening="true"; else listening="false"; fi
+    rm -f "$tmph"
+    emit "$(_stats_data true "$listening" "")" \
+      "sing-box 用量统计已开启（幂等：片段已存在且内容一致，本次未重写、未重启）→ $(_stats_endpoint)；$_AGG_NOTE"
+    return 0
+  fi
+
+  # 1) 写片段（conf/core.sh 的 stats_write_fragment；只绑 127.0.0.1）
+  env -i PATH="$PATH" HOME="${HOME:-/root}" SB_ROOT="$ROOT" SB_CONFIG_DIR="$cdir" \
+    SB_STATS_FILE="$SB_STATS_FILE" SB_STATS_CONTROLLER="$SB_STATS_CONTROLLER" \
+    bash "$core_sh" stats enable </dev/null >"$tmph" 2>&1
+  local wrc=$?
+  local wtail; wtail="$(_stats_log_tail "$tmph")"; rm -f "$tmph"
+  if (( wrc != 0 )) || [[ ! -f "$frag" ]]; then
+    [[ -f "$frag" ]] && rm -f "$frag"   # 半成品一律清掉，配置目录回到原样
+    _json_fail INTERNAL "写入 clash_api 片段失败 (exit=$wrc): $wtail" \
+      "{\"config_ref\":\"$(_stats_config_ref)\"}" 1
+  fi
+
+  # 2) sing-box check -D <root> -C <config>：不过就删片段回滚
+  local cout crc=0
+  cout="$("$bin" check -D "$ROOT" -C "$cdir" 2>&1)" || crc=$?
+  if (( crc != 0 )); then
+    rm -f "$frag"
+    local rc2=0; "$bin" check -D "$ROOT" -C "$cdir" >/dev/null 2>&1 || rc2=$?
+    local rb=""; (( rc2 == 0 )) && rb="（回滚后 check rc=0）"
+    _json_fail INVALID_CONFIG \
+      "clash_api 片段未通过 sing-box check (rc=$crc)，已删除片段回滚$rb：$(printf '%s' "$cout" | tail -5 | tr '\n' ' ')" \
+      "$(python3 - "$(_stats_config_ref)" "$crc" "$rc2" <<'PY'
+import json, sys
+print(json.dumps({"config_ref": sys.argv[1], "check_rc": int(sys.argv[2]),
+                  "rolled_back": True, "check_rc_after_rollback": int(sys.argv[3])}))
+PY
+)" 1
+  fi
+
+  # 3) 重启（sb_reload：check 通过才 restart）
+  local rlog; rlog="$(mktemp)"
+  local rrc=0; _stats_reload "$rlog" || rrc=$?
+  local rtail; rtail="$(_stats_log_tail "$rlog")"; rm -f "$rlog"
+  if (( rrc == 1 )); then
+    # 重启失败 → 删片段 + 再重启，回到开启前的运行状态，然后如实报错
+    rm -f "$frag"
+    local rlog2; rlog2="$(mktemp)"; _stats_reload "$rlog2" >/dev/null 2>&1 || true; rm -f "$rlog2"
+    _json_fail INTERNAL "重启内核失败，已删除片段并再次重启回滚: $rtail" \
+      "$(python3 - "$(_stats_config_ref)" <<'PY'
+import json, sys
+print(json.dumps({"config_ref": sys.argv[1], "rolled_back": True, "check_rc": 0}))
+PY
+)" 1
+  fi
+
+  # 4) 复查端口在听（clash_api 是 TCP；connect 成功才算真的生效）
+  local svc="restarted" listening="false"
+  if (( rrc == 2 )); then
+    svc="not_applicable"; listening="null"   # 无 systemd：无法证明端口，不编造 true
+  elif _stats_wait_port "$port" open; then
+    listening="true"
+  else
+    # 片段在、check 过、端口不听 → 本次开启**不算成功**：删片段回滚。
+    # 绝不让调用方拿着 enabled:true 却一个数都取不到（那是最坏的一种假成功）。
+    rm -f "$frag"
+    local rlog3; rlog3="$(mktemp)"; _stats_reload "$rlog3" >/dev/null 2>&1 || true; rm -f "$rlog3"
+    _json_fail INTERNAL \
+      "clash_api 片段已写入且 sing-box check 通过，但重启后 $SB_STATS_CONTROLLER 不在听；已删除片段并重启回滚" \
+      "$(python3 - "$(_stats_config_ref)" <<'PY'
+import json, sys
+print(json.dumps({"config_ref": sys.argv[1], "rolled_back": True,
+                  "reason": "port_not_listening_after_restart"}))
+PY
+)" 1
+  fi
+
+  local sha_after; sha_after="$(_stats_node_sha)"
+  local same="true"; [[ "$sha_before" == "$sha_after" ]] || same="false"
+  local data
+  data="$(python3 - "$(_stats_data true "$listening" "")" "$svc" "$same" \
+                  "$sha_before" "$sha_after" <<'PY'
+import json, sys
+base = json.loads(sys.argv[1])
+base.update({"service": sys.argv[2],
+             "node_fragments_unchanged": sys.argv[3] == "true",
+             "node_fragments_sha_before": sys.argv[4],
+             "node_fragments_sha_after": sys.argv[5]})
+print(json.dumps(base, ensure_ascii=False))
+PY
+)"
+  local msg="已开启 sing-box 用量统计：写入 config/$SB_STATS_FILE（仅回环 127.0.0.1:19003）、sing-box check rc=0、内核已重启、端口在听"
+  (( rrc == 2 )) && msg="已写入 config/$SB_STATS_FILE（仅回环 127.0.0.1:19003）、sing-box check rc=0（本机无 systemd 单元，未重启、端口未验证）"
+  [[ "$same" == "true" ]] || msg="$msg、⚠ 节点片段发生了变化"
+  emit "$data" "$msg；$_AGG_NOTE"
+  return 0
 }
 
 # ------------------------------------------------------------------ server node export
@@ -3896,6 +4314,7 @@ case "$CMD" in
       nodes)  cmd_server_nodes ;;
       config) cmd_server_config "$@" ;;
       node)   cmd_server_node "$@" ;;
+      stats)  cmd_server_stats "$@" ;;
       upgrade) cmd_server_upgrade "$@" ;;
       "")     _json_fail INVALID_ARGUMENT "缺少 server 子命令" "null" 2 ;;
       *)      _json_fail UNSUPPORTED "server $sub 未实现" "null" 3 ;;
