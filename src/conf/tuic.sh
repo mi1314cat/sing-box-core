@@ -18,23 +18,51 @@ extract_cert_domain() {
 }
 
 ask_cert() {
-    echo "TLS 证书：" >&2
-    echo "  1) 手动输入 crt/key 路径" >&2
-    echo "  2) 生成自签证书" >&2
-    # 预置方案点名要真证书时, 默认值落到 1 (手动输入 crt/key); 否则默认 2=自签
-    local tdef=2 thint=""
-    case "${SB_PRESET_CERT:-}" in
-        真证书|real) tdef=1; thint=" (预置方案指定真证书, 请填 crt/key 路径)" ;;
-        selfsign)    thint=" (预置方案指定自签)" ;;
-    esac
-    [[ -n "$thint" ]] && echo -e "    ${MAGENTA}${thint}${RESET}" >&2
-    local c=""; read -r -p "  选择 (默认 ${tdef}): " c; c=$(clean_input "$c")
-    [[ -z "$c" ]] && c=$tdef
-    # 批量选了真证书就改判到真证书分支, 否则这里默认 2=自签 会把 ③ 的选择架空
-    sb_batch_tls_override 1 c
+    local c=""
+    # ---- 非交互层 (SB_ARG_CERT) ----
+    # kctl.sh server node create 用: 有值就直接定证书方案, 不打印菜单也不读 stdin;
+    # 未设置时下面的交互路径逐字不变。TUIC **没有 Reality** 可选, 只有:
+    #   self -> 自签 (SB_ARG_DOMAIN 可指定 CN, 否则随机域名)
+    #   real -> 复用已有真证书 (SB_ARG_CERT_FILE / SB_ARG_KEY_FILE 必填)
+    if sb_arg CERT >/dev/null; then
+        case "$(sb_arg CERT)" in
+            self) c=2 ;;
+            real) c=1 ;;
+            # 本协议没有 Reality 可选(内核有 reality 字段也不算"能建"), 明确拒绝而不是降级
+            *) print_error "SB_ARG_CERT 非法: $(sb_arg CERT) (本协议只支持 self|real)"; return 1 ;;
+        esac
+    else
+        echo "TLS 证书：" >&2
+        echo "  1) 手动输入 crt/key 路径" >&2
+        echo "  2) 生成自签证书" >&2
+        # 预置方案点名要真证书时, 默认值落到 1 (手动输入 crt/key); 否则默认 2=自签
+        local tdef=2 thint=""
+        case "${SB_PRESET_CERT:-}" in
+            真证书|real) tdef=1; thint=" (预置方案指定真证书, 请填 crt/key 路径)" ;;
+            selfsign)    thint=" (预置方案指定自签)" ;;
+        esac
+        [[ -n "$thint" ]] && echo -e "    ${MAGENTA}${thint}${RESET}" >&2
+        read -r -p "  选择 (默认 ${tdef}): " c; c=$(clean_input "$c")
+        [[ -z "$c" ]] && c=$tdef
+        # 批量选了真证书就改判到真证书分支, 否则这里默认 2=自签 会把 ③ 的选择架空
+        sb_batch_tls_override 1 c
+    fi
+    if [[ "$c" == "1" ]] && sb_arg CERT_FILE >/dev/null; then
+        # 非交互真证书: 直接用调用方给的一对文件, 不问也不扫
+        local _cf _kf _cd
+        _cf=$(sb_arg CERT_FILE); _kf=$(sb_arg KEY_FILE || true)
+        [[ -f "$_cf" && -f "$_kf" ]] || {
+            print_error "SB_ARG_CERT=real 需要 SB_ARG_CERT_FILE / SB_ARG_KEY_FILE 指向已存在的文件"; return 1; }
+        cert_not_expired "$_cf" || { print_error "证书已过期或无法读取: $_cf"; return 1; }
+        CERT_FILE="$_cf"; KEY_FILE="$_kf"; CERT_TRUSTED=true
+        _cd=$(sb_arg DOMAIN || true)
+        [[ -n "$_cd" ]] || _cd=$(extract_cert_domain "$_cf")
+        CERT_DOMAIN="$_cd"; return 0
+    fi
     if [[ "$c" == "2" ]]; then
         local dom
-        dom=$(safe_read "自签域名" "$(random_domain)")
+        # 非交互只给 SB_ARG_DOMAIN 时也直接采用, 不再问
+        if ! dom=$(sb_arg DOMAIN); then dom=$(safe_read "自签域名" "$(random_domain)"); fi
         CERT_FILE="$CERT_DIR/cert-$dom.crt"; KEY_FILE="$CERT_DIR/key-$dom.key"
         mkdir -p "$CERT_DIR"
         if [[ ! -f "$CERT_FILE" ]]; then
@@ -70,13 +98,25 @@ add_config() {
     # -> 建节点/启动 FATAL (实测 1.14.2 与 1.14.6 的 `sing-box check` 都失败)。
     # 菜单里继续叫 "new-reno" (大家都这么写), 但**发出去的值必须是 new_reno**。
     local congestion
-    congestion=$(safe_read "拥塞控制 (bbr/cubic/new-reno)" "bbr")
-    congestion="${congestion,,}"
-    case "$congestion" in
-        bbr|cubic) ;;
-        new-reno|new_reno) congestion="new_reno" ;;
-        *) congestion="bbr"; print_warn "未知算法, 已回落 bbr" ;;
-    esac
+    # ---- 非交互层 (SB_ARG_CONGESTION) ----
+    # 有值就直接用, 不打印菜单也不读 stdin; 未设置时下面的交互路径逐字不变。
+    # 非法值直接拒: 交互路径的"回落 bbr"只适合人, 机器调用方拿不到错就是假成功。
+    if congestion=$(sb_arg CONGESTION); then
+        congestion="${congestion,,}"
+        case "$congestion" in
+            bbr|cubic) ;;
+            new-reno|new_reno) congestion="new_reno" ;;
+            *) print_error "SB_ARG_CONGESTION 非法: $congestion (bbr|cubic|new-reno)"; return 1 ;;
+        esac
+    else
+        congestion=$(safe_read "拥塞控制 (bbr/cubic/new-reno)" "bbr")
+        congestion="${congestion,,}"
+        case "$congestion" in
+            bbr|cubic) ;;
+            new-reno|new_reno) congestion="new_reno" ;;
+            *) congestion="bbr"; print_warn "未知算法, 已回落 bbr" ;;
+        esac
+    fi
 
     # 取序号与文件路径 (这两行之前被改 tag 时误删了 —— 结果 write_config 收到
     # 空的路径, 报 "lib.sh: line 1965: : No such file or directory")
@@ -155,6 +195,14 @@ list_configs() {
     done
 }
 
+# 非交互删除 (kctl.sh server node remove --name 走这条)。
+# 清理逻辑全部在 lib.sh 的 sb_delete_node_by_tag 里 —— 交互菜单与非交互共用
+# 同一份, 不复制第二遍(复制必然分叉, 少删一样东西就留下幽灵节点)。
+# 返回: 0 已删 / 4 tag 不存在 (幂等, 第二次删 = 4)。
+delete_by_tag() {
+    sb_delete_node_by_tag "${1:-}"
+}
+
 delete_config() {
     list_configs
     read -r -p "输入要删除的编号: " num
@@ -164,33 +212,12 @@ delete_config() {
     local idx file tag
     idx=$(printf "%02d" "$num"); file="$SB_CONFIG_DIR/$PROTO-$idx.json"; tag="${PROTO}${idx}"
     [[ -f "$file" ]] || { print_error "编号不存在"; return 1; }
-    # 先取端口再删文件 —— 文件没了就再也证明不了这个端口属于本节点。
-    # 交给 close_node_port 按"归属已确认"的口径关闭, 它只认 .fw-ports 登记过的
-    # 端口, 且 sshd 在听的 / 系统常用端口一律不碰。
-    local fw_port; fw_port=$(jq -r '.inbounds[0].listen_port // empty' "$file" 2>/dev/null)
-    # 产物文件名带形态后缀(如 sb_client-trojan03-TLS.json), 而这里的 $tag
-    # 不带后缀, 所以按字面删的是 sb_client-trojan03.json —— 永远删不到,
-    # 于是已删节点的产物长期残留, 还会被 gen_full_profile 读进聚合配置,
-    # 分享链接一直下发连不上的假节点。改按前缀通配删。
-    # 两种后缀都要匹配: 形态后缀是 "-TLS"/"-REALITY"(sb_client-tuic02-TLS.json),
-    # 而 "tuic02.*" 只匹配点号开头的后缀, 匹配不到带形态后缀的那个文件。
-    rm -f "$file" "$SB_OUT_DIR/sb_share-$tag".* "$SB_OUT_DIR/sb_share-$tag"-* \
-          "$SB_OUT_DIR/sb_client-$tag".* "$SB_OUT_DIR/sb_client-$tag"-* \
-          "$SB_OUT_DIR/sb_meta-$tag".* "$SB_OUT_DIR/sb_meta-$tag"-* 2>/dev/null
-    [[ -n "$fw_port" ]] && close_node_port "$fw_port" "$tag"
-    sb_check && sb_reload || print_warn "请手动确认服务状态"
-    # 重建聚合产物, 并同步 nginx ——
-    # 少了前者, sb_client-all.json 里会一直留着已删节点的 outbound, 分享链接
-    # 下发连不上的假节点; 少了后者, 站点配置里留着指向已删端口的 location,
-    # Cloudflare 回源直接 502。
-    declare -F sb_regen_aggregate >/dev/null 2>&1 && sb_regen_aggregate
-    declare -F sb_resync_cdn >/dev/null 2>&1 && sb_resync_cdn
-    print_ok "已删除 $tag"
+    delete_by_tag "$tag"
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
     case "${1:-}" in
-        add) add_config ;; list) list_configs ;; del) delete_config ;; check) sb_check ;;
+        add) add_config ;; list) list_configs ;; del) delete_config ;; rmtag) delete_by_tag "${2:-}" ;; check) sb_check ;;
         *)
             while true; do
                 print_title "TUIC 节点管理"

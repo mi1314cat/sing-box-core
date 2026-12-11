@@ -20,22 +20,47 @@ add_config() {
         armv7l|armv8l) best="2022-blake3-chacha20-poly1305" ;;
         *) best="2022-blake3-aes-128-gcm" ;;
     esac
-    # 方法枚举只能是 sing-box 内核真实存在的三件套 —— SS2022 只有
-    # aes-128-gcm / aes-256-gcm / chacha20-poly1305 (option/shadowsocks.go:6,
-    # 真正的校验在 sing-shadowsocks2/shadowaead_2022/method.go 的 MethodList)。
-    # 这里原来还有 4) 2022-blake3-aes-192-gcm: 内核**没有**这个算法,
-    # 选了它 write_config 会成功、sb_check 必然失败 -> 配置被 rm, 节点永远建不出来
-    # (实测: `initialize inbound[0]: unsupported method: 2022-blake3-aes-192-gcm`)。
-    read -r -p "方法 [1=AES-128 (x86默认), 2=AES-256 (更安全 43字符), 3=ChaCha20 (ARM 推荐), 回车=自动 ($best)] : " mc
-    mc=$(clean_input "$mc"); [[ -z "$mc" ]] && mc=auto
-    case "$mc" in
-        1) method="2022-blake3-aes-128-gcm"; key=$(safe_read "PSK (base64, 16字节 => 22字符)" "$(openssl rand -base64 16 | tr -d '\n')") ;;
-        2) method="2022-blake3-aes-256-gcm"; key=$(safe_read "PSK (base64, 32字节 => 43字符)" "$(openssl rand -base64 32 | tr -d '\n')") ;;
-        3) method="2022-blake3-chacha20-poly1305"; key=$(safe_read "PSK (base64, 32字节 => 43字符)" "$(openssl rand -base64 32 | tr -d '\n')") ;;
-        *) method="$best"
-           if [[ "$method" == *aes-128* ]]; then key=$(openssl rand -base64 16 | tr -d '\n')
-           else key=$(openssl rand -base64 32 | tr -d '\n'); fi ;;
-    esac
+    # ---- 非交互层 (SB_ARG_METHOD / SB_ARG_KEY) ----
+    # kctl.sh server node create 用: 有值就直接用, 不打印菜单也不读 stdin;
+    # 未设置时下面的交互路径逐字不变。
+    #   SB_ARG_METHOD = 内核方法名(白名单三件套), 空 = 按架构自动选
+    #   SB_ARG_KEY    = base64 PSK (长度必须与算法匹配: aes-128 16 字节, 其余 32 字节)
+    if sb_arg METHOD >/dev/null; then
+        method=$(sb_arg METHOD)
+        case "$method" in
+            2022-blake3-aes-128-gcm|2022-blake3-aes-256-gcm|2022-blake3-chacha20-poly1305) ;;
+            *) print_error "SB_ARG_METHOD 非法: $method (2022-blake3-aes-128-gcm|2022-blake3-aes-256-gcm|2022-blake3-chacha20-poly1305)"; return 1 ;;
+        esac
+        if key=$(sb_arg KEY); then
+            # PSK 长度对不上时内核要到 initialize 才报错, 这里提前拦:
+            # 长度错 = 客户端也解不开, 属于"建出来也连不上"的假成功。
+            local _klen _want
+            _want=32; [[ "$method" == *aes-128* ]] && _want=16
+            _klen=$(printf '%s' "$key" | base64 -d 2>/dev/null | wc -c | tr -d ' ')
+            [[ "$_klen" == "$_want" ]] || {
+                print_error "SB_ARG_KEY 长度不匹配: $method 需要 ${_want} 字节 base64 PSK (实际解出 ${_klen:-0} 字节)"; return 1; }
+        else
+            if [[ "$method" == *aes-128* ]]; then key=$(openssl rand -base64 16 | tr -d '\n')
+            else key=$(openssl rand -base64 32 | tr -d '\n'); fi
+        fi
+    else
+        # 方法枚举只能是 sing-box 内核真实存在的三件套 —— SS2022 只有
+        # aes-128-gcm / aes-256-gcm / chacha20-poly1305 (option/shadowsocks.go:6,
+        # 真正的校验在 sing-shadowsocks2/shadowaead_2022/method.go 的 MethodList)。
+        # 这里原来还有 4) 2022-blake3-aes-192-gcm: 内核**没有**这个算法,
+        # 选了它 write_config 会成功、sb_check 必然失败 -> 配置被 rm, 节点永远建不出来
+        # (实测: `initialize inbound[0]: unsupported method: 2022-blake3-aes-192-gcm`)。
+        read -r -p "方法 [1=AES-128 (x86默认), 2=AES-256 (更安全 43字符), 3=ChaCha20 (ARM 推荐), 回车=自动 ($best)] : " mc
+        mc=$(clean_input "$mc"); [[ -z "$mc" ]] && mc=auto
+        case "$mc" in
+            1) method="2022-blake3-aes-128-gcm"; key=$(safe_read "PSK (base64, 16字节 => 22字符)" "$(openssl rand -base64 16 | tr -d '\n')") ;;
+            2) method="2022-blake3-aes-256-gcm"; key=$(safe_read "PSK (base64, 32字节 => 43字符)" "$(openssl rand -base64 32 | tr -d '\n')") ;;
+            3) method="2022-blake3-chacha20-poly1305"; key=$(safe_read "PSK (base64, 32字节 => 43字符)" "$(openssl rand -base64 32 | tr -d '\n')") ;;
+            *) method="$best"
+               if [[ "$method" == *aes-128* ]]; then key=$(openssl rand -base64 16 | tr -d '\n')
+               else key=$(openssl rand -base64 32 | tr -d '\n'); fi ;;
+        esac
+    fi
 
     idx=$(get_next_index "$PROTO"); file="$SB_CONFIG_DIR/$PROTO-$idx.json"; tag="${PROTO}${idx}$(tag_form_suffix plain "${SB_PRESET_TAG:-}")"   # 名字体现档位与方案
     sb_ask_multiplex shadowsocks server; local _mux=$(sb_mux_json_server)
@@ -108,6 +133,14 @@ list_configs() {
     done
 }
 
+# 非交互删除 (kctl.sh server node remove --name 走这条)。
+# 清理逻辑全部在 lib.sh 的 sb_delete_node_by_tag 里 —— 交互菜单与非交互共用
+# 同一份, 不复制第二遍(复制必然分叉, 少删一样东西就留下幽灵节点)。
+# 返回: 0 已删 / 4 tag 不存在 (幂等, 第二次删 = 4)。
+delete_by_tag() {
+    sb_delete_node_by_tag "${1:-}"
+}
+
 delete_config() {
     list_configs
     read -r -p "输入要删除的编号: " num
@@ -117,33 +150,12 @@ delete_config() {
     local idx file tag
     idx=$(printf "%02d" "$num"); file="$SB_CONFIG_DIR/$PROTO-$idx.json"; tag="${PROTO}${idx}"
     [[ -f "$file" ]] || { print_error "编号不存在"; return 1; }
-    # 先取端口再删文件 —— 文件没了就再也证明不了这个端口属于本节点。
-    # 交给 close_node_port 按"归属已确认"的口径关闭, 它只认 .fw-ports 登记过的
-    # 端口, 且 sshd 在听的 / 系统常用端口一律不碰。
-    local fw_port; fw_port=$(jq -r '.inbounds[0].listen_port // empty' "$file" 2>/dev/null)
-    # 产物文件名带形态后缀(如 sb_client-trojan03-TLS.json), 而这里的 $tag
-    # 不带后缀, 所以按字面删的是 sb_client-trojan03.json —— 永远删不到,
-    # 于是已删节点的产物长期残留, 还会被 gen_full_profile 读进聚合配置,
-    # 分享链接一直下发连不上的假节点。改按前缀通配删。
-    # 两种后缀都要匹配: 形态后缀是 "-TLS"/"-REALITY"(sb_client-tuic02-TLS.json),
-    # 而 "tuic02.*" 只匹配点号开头的后缀, 匹配不到带形态后缀的那个文件。
-    rm -f "$file" "$SB_OUT_DIR/sb_share-$tag".* "$SB_OUT_DIR/sb_share-$tag"-* \
-          "$SB_OUT_DIR/sb_client-$tag".* "$SB_OUT_DIR/sb_client-$tag"-* \
-          "$SB_OUT_DIR/sb_meta-$tag".* "$SB_OUT_DIR/sb_meta-$tag"-* 2>/dev/null
-    [[ -n "$fw_port" ]] && close_node_port "$fw_port" "$tag"
-    sb_check && sb_reload || print_warn "请手动确认服务状态"
-    # 重建聚合产物, 并同步 nginx ——
-    # 少了前者, sb_client-all.json 里会一直留着已删节点的 outbound, 分享链接
-    # 下发连不上的假节点; 少了后者, 站点配置里留着指向已删端口的 location,
-    # Cloudflare 回源直接 502。
-    declare -F sb_regen_aggregate >/dev/null 2>&1 && sb_regen_aggregate
-    declare -F sb_resync_cdn >/dev/null 2>&1 && sb_resync_cdn
-    print_ok "已删除 $tag"
+    delete_by_tag "$tag"
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
     case "${1:-}" in
-        add) add_config ;; list) list_configs ;; del) delete_config ;; check) sb_check ;;
+        add) add_config ;; list) list_configs ;; del) delete_config ;; rmtag) delete_by_tag "${2:-}" ;; check) sb_check ;;
         *)
             while true; do
                 print_title "Shadowsocks 节点管理"

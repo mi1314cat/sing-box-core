@@ -18,27 +18,42 @@ extract_cert_domain() {
 }
 
 ask_cert() {  # 输出三种: CERT_FILE+KEY_FILE (TLS) / REALITY_ENV (Reality = TLS enabled false)
-    echo "TLS 证书: 1) 真证书 2) 自签(pin) 3) Reality (AnyReality 同款) [默认 2]" >&2
-    # 批量生成 Reality 变体时由 batch 显式指定 (见 batch.sh 注释);
-    # 只替换交互输入, 复用下方原有 Reality 分支
+    # ---- 非交互层 (SB_ARG_CERT) ----
+    # kctl.sh server node create 用: 有值就直接定证书方案, 不打印菜单也不读
+    # stdin; 未设置时下面的交互路径逐字不变。取值与 vless.sh 同一套:
+    #   reality -> Reality (密钥对/short_id 自动生成, SB_ARG_DOMAIN 可指定握手目标)
+    #   self    -> 自签 (SB_ARG_DOMAIN 可指定 CN, 否则随机域名)
+    #   real    -> 复用已有真证书 (SB_ARG_CERT_FILE / SB_ARG_KEY_FILE 必填)
+    # 守卫只决定"菜单答案 c", 之后仍走下面**同一套**分支 —— 不复制第二份逻辑。
     local c
-    # 预置方案指定 Reality 时默认落在 3, 一路回车才是真正的一键生成。
-    local def=2 def_hint=""
-    case "${SB_PRESET_CERT:-}" in
-        reality)  def=3; def_hint=" (预置方案指定 Reality)" ;;
-        selfsign) def=2; def_hint=" (预置方案指定自签)" ;;
-        # CDN 方案必须有真证书 (Cloudflare 不接受自签回源), 见 vless.sh 同处注释
-        真证书|real) def=1; def_hint=" (CDN 方案必须有真证书, 请填 crt/key 路径)" ;;
-    esac
-    if [[ "${SB_FORCE_TLS_REALTY:-}" == "1" ]]; then c=3
+    if sb_arg CERT >/dev/null; then
+        case "$(sb_arg CERT)" in
+            reality) c=3 ;;
+            self)    c=2 ;;
+            real)    c=1 ;;
+            *) print_error "SB_ARG_CERT 非法: $(sb_arg CERT) (reality|self|real)"; return 1 ;;
+        esac
+    elif [[ "${SB_FORCE_TLS_REALTY:-}" == "1" ]]; then c=3
     else
+        echo "TLS 证书: 1) 真证书 2) 自签(pin) 3) Reality (AnyReality 同款) [默认 2]" >&2
+        # 批量生成 Reality 变体时由 batch 显式指定 (见 batch.sh 注释);
+        # 只替换交互输入, 复用下方原有 Reality 分支
+        # 预置方案指定 Reality 时默认落在 3, 一路回车才是真正的一键生成。
+        local def=2 def_hint=""
+        case "${SB_PRESET_CERT:-}" in
+            reality)  def=3; def_hint=" (预置方案指定 Reality)" ;;
+            selfsign) def=2; def_hint=" (预置方案指定自签)" ;;
+            # CDN 方案必须有真证书 (Cloudflare 不接受自签回源), 见 vless.sh 同处注释
+            真证书|real) def=1; def_hint=" (CDN 方案必须有真证书, 请填 crt/key 路径)" ;;
+        esac
         echo -e "    ${MAGENTA}${def_hint}${RESET}" >&2
         read -r -p "选择 (回车=${def}): " c; c=$(clean_input "$c"); [[ -z "$c" ]] && c=$def
         sb_batch_tls_override 1 c
     fi
     if [[ "$c" == "3" ]]; then
         local dom sni
-        dom=$(safe_read "Reality 握手目标 (统一 domains.sh)" "$(random_domain)")
+        # 非交互只给 SB_ARG_DOMAIN 时也直接采用, 不再问
+        if ! dom=$(sb_arg DOMAIN); then dom=$(safe_read "Reality 握手目标 (统一 domains.sh)" "$(random_domain)"); fi
         mkdir -p "$CERT_DIR"
         if [[ ! -f "$SB_OUT_DIR/reality-keys.json" ]]; then
             local kp=("$("$SB_BIN" generate reality-keypair 2>/dev/null | awk -F': ' "/PrivateKey|PublicKey/{print \$NF}")")
@@ -59,12 +74,27 @@ ask_cert() {  # 输出三种: CERT_FILE+KEY_FILE (TLS) / REALITY_ENV (Reality = 
         return 0
     fi
     if [[ "$c" == "2" ]]; then
-        local d; d=$(safe_read "自签伪装域名 (统一 domains.sh)" "$(random_domain)")
+        local d
+        # 非交互只给 SB_ARG_DOMAIN 时也直接采用, 不再问
+        if ! d=$(sb_arg DOMAIN); then d=$(safe_read "自签伪装域名 (统一 domains.sh)" "$(random_domain)"); fi
         mkdir -p "$CERT_DIR"
         CERT_FILE="$CERT_DIR/cert-$d.crt"; KEY_FILE="$CERT_DIR/key-$d.key"
         [[ -f "$CERT_FILE" ]] || openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
             -keyout "$KEY_FILE" -out "$CERT_FILE" -days 3650 -subj "/CN=$d" -addext "subjectAltName=DNS:$d" >/dev/null 2>&1
+        [[ -s "$CERT_FILE" && -s "$KEY_FILE" ]] || { print_error "自签证书生成失败: $CERT_FILE"; return 1; }
         CERT_DOMAIN="$d"; CERT_TRUSTED=false; return 0
+    fi
+    # 非交互真证书 (SB_ARG_CERT=real): 直接用调用方给的一对文件, 不问也不扫。
+    if [[ "$c" == "1" ]] && sb_arg CERT_FILE >/dev/null; then
+        local _cf _kf _cd
+        _cf=$(sb_arg CERT_FILE); _kf=$(sb_arg KEY_FILE || true)
+        [[ -f "$_cf" && -f "$_kf" ]] || {
+            print_error "SB_ARG_CERT=real 需要 SB_ARG_CERT_FILE / SB_ARG_KEY_FILE 指向已存在的文件"; return 1; }
+        cert_not_expired "$_cf" || { print_error "证书已过期或无法读取: $_cf"; return 1; }
+        CERT_FILE="$_cf"; KEY_FILE="$_kf"; CERT_TRUSTED=true
+        _cd=$(sb_arg DOMAIN || true)
+        [[ -n "$_cd" ]] || _cd=$(extract_cert_domain "$_cf")
+        CERT_DOMAIN="$_cd"; return 0
     fi
     # 真证书: 批量模式用 batch 入口选好的那张; 交互模式列出本机证书让你选,
     # 而不是要你手打 crt/key 路径 —— 手打几乎没人填对, 填错了报错还很难看出来。
@@ -292,6 +322,14 @@ list_configs() {
     done
 }
 
+# 非交互删除 (kctl.sh server node remove --name 走这条)。
+# 清理逻辑全部在 lib.sh 的 sb_delete_node_by_tag 里 —— 交互菜单与非交互共用
+# 同一份, 不复制第二遍(复制必然分叉, 少删一样东西就留下幽灵节点)。
+# 返回: 0 已删 / 4 tag 不存在 (幂等, 第二次删 = 4)。
+delete_by_tag() {
+    sb_delete_node_by_tag "${1:-}"
+}
+
 delete_config() {
     list_configs
     read -r -p "输入要删除的编号: " num; num=$(clean_input "$num")
@@ -301,33 +339,12 @@ delete_config() {
     local idx file tag
     idx=$(printf "%02d" "$num"); file="$SB_CONFIG_DIR/$PROTO-$idx.json"; tag="${PROTO}${idx}"
     [[ -f "$file" ]] || { print_error "编号不存在"; return 1; }
-    # 先取端口再删文件 —— 文件没了就再也证明不了这个端口属于本节点。
-    # 交给 close_node_port 按"归属已确认"的口径关闭, 它只认 .fw-ports 登记过的
-    # 端口, 且 sshd 在听的 / 系统常用端口一律不碰。
-    local fw_port; fw_port=$(jq -r '.inbounds[0].listen_port // empty' "$file" 2>/dev/null)
-    # 产物文件名带形态后缀(如 sb_client-trojan03-TLS.json), 而这里的 $tag
-    # 不带后缀, 所以按字面删的是 sb_client-trojan03.json —— 永远删不到,
-    # 于是已删节点的产物长期残留, 还会被 gen_full_profile 读进聚合配置,
-    # 分享链接一直下发连不上的假节点。改按前缀通配删。
-    # 两种后缀都要匹配: 形态后缀是 "-TLS"/"-REALITY"(sb_client-tuic02-TLS.json),
-    # 而 "tuic02.*" 只匹配点号开头的后缀, 匹配不到带形态后缀的那个文件。
-    rm -f "$file" "$SB_OUT_DIR/sb_share-$tag".* "$SB_OUT_DIR/sb_share-$tag"-* \
-          "$SB_OUT_DIR/sb_client-$tag".* "$SB_OUT_DIR/sb_client-$tag"-* \
-          "$SB_OUT_DIR/sb_meta-$tag".* "$SB_OUT_DIR/sb_meta-$tag"-* 2>/dev/null
-    [[ -n "$fw_port" ]] && close_node_port "$fw_port" "$tag"
-    sb_check && sb_reload || print_warn "请手动确认服务状态"
-    # 重建聚合产物, 并同步 nginx ——
-    # 少了前者, sb_client-all.json 里会一直留着已删节点的 outbound, 分享链接
-    # 下发连不上的假节点; 少了后者, 站点配置里留着指向已删端口的 location,
-    # Cloudflare 回源直接 502。
-    declare -F sb_regen_aggregate >/dev/null 2>&1 && sb_regen_aggregate
-    declare -F sb_resync_cdn >/dev/null 2>&1 && sb_resync_cdn
-    print_ok "已删除 $tag"
+    delete_by_tag "$tag"
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
     case "${1:-}" in
-        add) add_config ;; list) list_configs ;; del) delete_config ;; check) sb_check ;;
+        add) add_config ;; list) list_configs ;; del) delete_config ;; rmtag) delete_by_tag "${2:-}" ;; check) sb_check ;;
         *) while true; do
             print_title "Trojan 节点管理"
             echo -e "${CYAN}1)${RESET} 添加\n${CYAN}2)${RESET} 列出\n${CYAN}3)${RESET} 删除\n${CYAN}0)${RESET} 返回"

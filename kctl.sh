@@ -24,6 +24,9 @@
 #   kctl.sh server node schema --proto <id> [--json]
 #                                 内核自报字段表（字段/枚举/默认值/预置/show_if，只读无副作用）
 #                                 create --params 的键 = fields[].name，未知键 INVALID_ARGUMENT(2)
+#                                 --proto ∈ vless|trojan|shadowsocks|hysteria2|tuic|anytls（按协议各一张表）
+#   kctl.sh server node remove --name <tag> [--json]
+#                                 按 tag 删节点（非交互）；tag 不存在 → NOT_FOUND(4)
 #   kctl.sh server upgrade [--to <ver>] [--dry-run] [--status] [--json]
 #                                 （备份 → 升级 → 验证 → 失败自动回滚 → 日志）
 #   kctl.sh service status|start|stop|restart [--json]
@@ -199,13 +202,22 @@ cmd_capabilities() {
   if [[ -f "$CLIENT_SH" ]]; then imp="true"; list="true"; rem="true"; fi
   if [[ -f "$SERVER_SH" ]]; then srv="true"; fi
   # server.node.create 的运行时支持度: 内核二进制 + 协议模块都要在 (缺一个就
-  # 只能报 supported=false, 否则调用方会拿到一个必然失败的命令)
-  local cr="false" crr="未安装服务端组件" crp="[]" _bin _mod
+  # 只能报 supported=false, 否则调用方会拿到一个必然失败的命令)。
+  # protocols 逐个按"该协议模块真的在本机"筛 —— 只报装得出来、也真的建过的协议。
+  local cr="false" crr="未安装服务端组件" crp="[]" _bin _mod _p _pv=""
   if [[ "$srv" == "true" ]]; then
     crr="未安装 sing-box 内核或协议模块"
     _bin="$(bin_path)" || _bin="$ROOT/sing-box"
+    for _p in "${CREATE_PROTOS[@]}"; do
+      _mod="$ROOT/conf/$_p.sh"; [[ -f "$_mod" ]] || _mod="$ROOT/src/conf/$_p.sh"
+      if [[ -f "$_mod" ]]; then _pv="$_pv${_pv:+,}\"$_p\""; fi
+    done
     _mod="$ROOT/conf/vless.sh"; [[ -f "$_mod" ]] || _mod="$ROOT/src/conf/vless.sh"
-    if [[ -x "$_bin" && -f "$_mod" ]]; then cr="true"; crr=""; crp='["vless"]'; fi
+    if [[ -x "$_bin" && -f "$_mod" ]]; then
+      cr="true"; crr=""; crp="[$_pv]"
+      # 缺某个协议模块时 protocols 会短一截, 但 supported 仍为 true(vless 在就行);
+      # 少了谁由 tc 复核时对照模块文件即可看出, 这里不额外编造 reason。
+    fi
   fi
   # server.node.schema 只读脚本里的守卫表: 不需要内核二进制、不需要 root。
   local sc="false" scr="未安装服务端组件" _lib
@@ -214,6 +226,22 @@ cmd_capabilities() {
     _mod="$ROOT/conf/vless.sh"; [[ -f "$_mod" ]] || _mod="$ROOT/src/conf/vless.sh"
     _lib="$ROOT/conf/lib.sh";   [[ -f "$_lib" ]] || _lib="$ROOT/src/conf/lib.sh"
     if [[ -f "$_mod" && -f "$_lib" ]]; then sc="true"; scr=""; fi
+  fi
+  # server.node.remove: 需要服务端组件 + config/ + 可执行内核 + lib.sh
+  # (清理逻辑在 lib.sh 的 sb_delete_node_by_tag; 没有 lib 就删不干净 —— 那种
+  #  情况宁可按 supported=false 报出来, 也不许报 true 然后只删一半。)
+  local rmok="false" rmrr="未安装服务端组件"
+  if [[ "$srv" == "true" ]]; then
+    rmrr="未安装服务端组件（缺少 config/）"
+    if [[ -d "$ROOT/config" ]]; then
+      rmrr="未找到可执行的 sing-box 内核二进制"
+      _bin="$(bin_path)" || _bin="$ROOT/sing-box"
+      if [[ -x "$_bin" ]]; then
+        _lib="$ROOT/conf/lib.sh"; [[ -f "$_lib" ]] || _lib="$ROOT/src/conf/lib.sh"
+        if [[ -f "$_lib" ]]; then rmok="true"; rmrr=""
+        else rmrr="未找到参数层 lib.sh（清理逻辑 sb_delete_node_by_tag 在里面）"; fi
+      fi
+    fi
   fi
   # server.config.validate: 需要服务端组件 + config/ 目录 + 可执行内核（单文件 check）
   # server.node.export:   只需要 config/ 目录（纯读文件名/端口，不跑内核）
@@ -235,10 +263,11 @@ cmd_capabilities() {
     fi
   fi
   emit "$(python3 - "$role" "$imp" "$list" "$rem" "$srv" "$SCHEMA" "$CLIENT_ROOT_DIR" \
-            "$cr" "$crr" "$crp" "$vok" "$vrr" "$eok" "$err" "$upok" "$uprr" "$sc" "$scr" <<'PY'
+            "$cr" "$crr" "$crp" "$vok" "$vrr" "$eok" "$err" "$upok" "$uprr" "$sc" "$scr" \
+            "$rmok" "$rmrr" <<'PY'
 import json, sys
 (role, imp, lst, rem, srv, schema, croot, cr, crr, crp,
- vok, vrr, eok, err, upok, uprr, sc, scr) = sys.argv[1:19]
+ vok, vrr, eok, err, upok, uprr, sc, scr, rmok, rmrr) = sys.argv[1:21]
 b = (lambda s: s == "true")
 crp = json.loads(crp) if crp else []
 print(json.dumps({
@@ -306,6 +335,15 @@ print(json.dumps({
                            "receipt": ["used_defaults", "effective",
                                        "overridden_by_flags", "warnings"],
                            "reason": None if b(cr) else crr},
+    # server.node.remove: 按 tag 删节点（非交互）。清理面与交互菜单完全一致
+    # (配置片段 / out 前缀通配 / 端口 / 聚合 / nginx), tag 不存在 → NOT_FOUND(4)。
+    "server.node.remove": {"supported": b(rmok), "since": 1 if b(rmok) else None,
+                           "argv": ["--name", "--json"] if b(rmok) else [],
+                           "idempotent": "NOT_FOUND(4)",
+                           "cleans": ["config/<proto>-NN.json", "out/sb_client-*",
+                                      "out/sb_share-*", "out/sb_meta-*",
+                                      "防火墙端口", "聚合产物", "nginx 片段"] if b(rmok) else [],
+                           "reason": None if b(rmok) else rmrr},
     # 单文件校验: 本版内核只有 `sing-box check -c <file>`, 没有目录合并语义;
     # 支持度要求"服务端组件 + config/ + 可执行内核"三者齐备。
     "server.config.validate": {"supported": b(vok), "since": 1 if b(vok) else None,
@@ -1715,11 +1753,15 @@ PY
 # 一件内核没保证的事。自检脚本把这份排除清单写死，内核将来增删 SB_ARG_*
 # 会立刻报警（而不是悄悄多一个没人知道的参数）。
 
-# 字段顺序 = schema 的渲染顺序 = create 发 SB_ARG_* 的顺序 = used_defaults 的顺序。
-# 必须与 _node_py 里 FIELDS 的顺序一致（自检脚本用"最小 create 的 used_defaults"
-# 与 schema.fields 逐项比对来断言，不靠人眼）。
-SB_NODE_FIELD_ORDER=(port server_name server_addr access_mode cert domain \
-  cert_file key_file transport tr_path tr_svc tr_host listen_addr flow mux fragment ech utls_fp preset)
+# 字段表/默认值只有一个真源: 下面的 _node_py 生成器(按协议各生成一份)。
+# bash 侧不再手写第二份顺序表 —— create 用 `_node_py plan <proto>` 现读同一份数据:
+#   order     = schema 的渲染顺序 = 发 SB_ARG_* 的顺序 = used_defaults 的顺序
+#   defaults  = create 的非交互基线(与 schema 里每项的 default 逐字相同)
+#   generated = 内核自己生成、永不回显的凭据名(如 uuid)
+# 旧版这里写死的是 vless 形状的 SB_NODE_FIELD_ORDER + 一张 vless 字段表, 扩协议
+# 必然漏改(而且会长出"shadowsocks 也有 cert 字段"这种谎), 所以整张表交给
+# python 按协议生成, bash 只消费。tools/check_node_create.py 会做静态对照:
+# fields[].name 必须逐个等于协议模块里真实存在的 sb_arg 守卫。
 
 _node_conf_dir() {  # $1=proto -> 协议模块所在目录: 部署布局 conf/ 优先, 源码布局 src/conf/ 兜底
   local p="${1:-vless}"
@@ -1734,25 +1776,30 @@ _node_kernel_version() {
 }
 
 # 元数据/校验的唯一生成器。枚举与默认值**全部现读内核真源**，不手抄：
-#   transport   ← lib.sh 的 SB_TRANSPORT_HTTP + sb_ask_transport 的裸 TCP 支
-#   utls_fp     ← lib.sh 的 SB_UTLS_FINGERPRINTS / SB_DEFAULT_UTLS_FP
-#   cert        ← vless.sh ask_cert 里 case "$_mode" 的各支
-#   access_mode ← lib.sh ask_access_mode 里 case "$_am" 的各支
-#   flow        ← lib.sh sb_ask_flow 里 case "$f" 的各支（"开"那一支在前）
-#   listen_addr ← lib.sh 的 SB_LISTEN_DEFAULT
-#   presets     ← lib.sh 的 SB_PRESETS 表（按 proto 过滤）
+#   transport     ← lib.sh 的 SB_TRANSPORT_HTTP + sb_ask_transport 的裸 TCP 支
+#   utls_fp       ← lib.sh 的 SB_UTLS_FINGERPRINTS / SB_DEFAULT_UTLS_FP
+#   cert          ← 该协议模块 ask_cert 里 case ... in 的 reality/self/real 分支
+#   access_mode   ← lib.sh ask_access_mode 里 case "$_am" 的各支
+#   flow          ← lib.sh sb_ask_flow 里 case "$f" 的各支（"开"那一支在前）
+#   congestion    ← tuic.sh add_config 里 case "$congestion" 的各支
+#   method        ← shadowsocks.sh 里 method= 的赋值（SS2022 三件套）
+#   listen_addr   ← lib.sh 的 SB_LISTEN_DEFAULT
+#   presets       ← lib.sh 的 SB_PRESETS 表（按 proto 过滤）
 # 真源一旦变形（数组/分支找不到）直接失败，绝不静默产出一张过期的表。
-_node_py() { # $1=mode(schema|parse) $2=proto [其余按模式]; 见 python 里的 argv 约定
+_node_py() { # $1=mode(schema|parse|plan) $2=proto [其余按模式]; 见 python 里的 argv 约定
   local mode="$1"; shift
   local dir; dir="$(_node_conf_dir "${1:-vless}")" || return 1
   local kv; kv="$(_node_kernel_version)"
   python3 - "$mode" "$dir" "$ROOT" "$kv" "${CREATE_PROTOS[*]}" "$PROJECT" "$SCHEMA" "$@" <<'PY'
-import json, os, re, sys
+import base64, json, os, re, sys
 
 mode, confdir, root, kver, protos_s, project, schema_v = sys.argv[1:8]
 extras = sys.argv[8:]
 PROTOS = [p for p in protos_s.split() if p]
-proto = (extras[0] if extras else (PROTOS[0] if PROTOS else "vless")).strip().lower()
+_raw = (extras[0] if extras else "").strip().lower()
+# proto 初值只用于"读哪个模块的真源": 空 = 用清单首项(vless)兜底; 非空但不在清单里,
+# 保留原值, 由 schema/plan/parse 各自报 UNSUPPORTED(3)(不能悄悄换成 vless)。
+proto = _raw if _raw else (PROTOS[0] if PROTOS else "vless")
 
 
 def die(msg):
@@ -1772,6 +1819,8 @@ def rd(path):
 LIBP = os.path.join(confdir, "lib.sh")
 MODP = os.path.join(confdir, proto + ".sh")
 LIB = rd(LIBP)
+
+
 def emit_error(code, msg, data, rc):
     """错误行: code \t message \t data_json; 由 kctl.sh 交回 _json_fail 统一封装信封。"""
     sys.stdout.write("%s\t%s\t%s\n" % (
@@ -1779,19 +1828,16 @@ def emit_error(code, msg, data, rc):
     raise SystemExit(rc)
 
 
-if mode in ("schema", "parse") and proto not in PROTOS:
-    emit_error("UNSUPPORTED",
-               "协议 %s 未实现自定义建站（内核参数层当前只有: %s）" % (proto, " ".join(PROTOS)),
-               {"field": "proto", "protocols": PROTOS}, 3)
-
 _MOD = None
+_MODP = None
 
 
 def mod():
     """协议模块按需读: proto 不在白名单时应报 UNSUPPORTED, 而不是"读不到文件"。"""
-    global _MOD
-    if _MOD is None:
+    global _MOD, _MODP
+    if _MODP != MODP or _MOD is None:
         _MOD = rd(MODP)
+        _MODP = MODP
     return _MOD
 
 
@@ -1880,6 +1926,36 @@ def flow_values(body):
     return vals
 
 
+# ---------------- 协议能力表: 每个协议允许哪些字段 ----------------
+# 这张表是"能力表"的唯一真源: schema.fields[]、create 发哪些 SB_ARG_*、
+# used_defaults 全从它生成。加一个协议 = 在模块里加 sb_arg 守卫 + 在这里加一行;
+# 两处不同步会被 tools/check_node_create.py 的静态对照当场抓住。
+SPECS = {
+    "vless": dict(label="VLESS", cert=True, cert_default="reality", access=True,
+                  transport=True, flow=True, mux=True, fragment=True, ech=True,
+                  utls=True, generated=["uuid"]),
+    "trojan": dict(label="Trojan", cert=True, cert_default="reality", access=True,
+                   transport=True, flow=False, mux=True, fragment=True, ech=True,
+                   utls=True, generated=["password"]),
+    "shadowsocks": dict(label="Shadowsocks-2022", cert=False, access=False,
+                        transport=False, flow=False, mux=True, fragment=False,
+                        ech=False, utls=False, generated=[]),
+    "hysteria2": dict(label="Hysteria2", cert=True, cert_default="self", access=False,
+                      transport=False, flow=False, mux=False, fragment=False,
+                      ech=True, utls=False, generated=["password"],
+                      extra=["up_mbps", "down_mbps", "obfs"]),
+    "tuic": dict(label="TUIC v5", cert=True, cert_default="self", access=False,
+                 transport=False, flow=False, mux=False, fragment=False, ech=True,
+                 utls=False, generated=["uuid", "password"], extra=["congestion"]),
+    "anytls": dict(label="AnyTLS", cert=True, cert_default="self", access=False,
+                   transport=False, flow=False, mux=False, fragment=False, ech=True,
+                   utls=True, generated=["password"],
+                   extra=["padding", "idle_check", "idle_timeout", "min_idle"]),
+}
+if set(SPECS) != set(PROTOS):
+    die("协议清单与 SPECS 不一致: CREATE_PROTOS=%s / SPECS=%s"
+        % (" ".join(PROTOS), " ".join(sorted(SPECS))))
+
 # ---------------- 真源解析 ----------------
 TR_HTTP = array("SB_TRANSPORT_HTTP", LIB)
 TR_BODY = func_body("sb_ask_transport", LIB)
@@ -1892,9 +1968,80 @@ if UTLS_DEFAULT not in UTLS_VALUES:
     die("SB_DEFAULT_UTLS_FP=%s 不在 SB_UTLS_FINGERPRINTS 里" % UTLS_DEFAULT)
 LISTEN_DEFAULT = const("SB_LISTEN_DEFAULT", LIB)
 FLOW_APPLIED = const("SB_FLOW_DEFAULT", LIB)
-CERT_VALUES = case_tokens(func_body("ask_cert", mod()), '"$_mode"')
 ACCESS_VALUES = case_tokens(func_body("ask_access_mode", LIB), '"$_am"')
 FLOW_VALUES = flow_values(func_body("sb_ask_flow", LIB))
+
+CERT_KNOWN = ("reality", "self", "real")
+
+
+def cert_values():
+    """该协议 ask_cert 里真正接受的证书档位 —— 从模块的 case 分支现读。"""
+    body = func_body("ask_cert", mod())
+    out = []
+    for tok in re.findall(r"(?m)^\s*(reality|self|real)\s*\)", body):
+        if tok not in out:
+            out.append(tok)
+    if not out:
+        die("%s.sh 的 ask_cert 里找不到 reality/self/real 分支（证书枚举必须从真源生成）"
+            % proto)
+    return out
+
+
+def method_values():
+    """shadowsocks.sh 里 method= 的赋值（SS2022 三件套, 内核不存在的算法不许出现）。"""
+    out = []
+    for tok in re.findall(r'method="(2022-blake3-[a-z0-9-]+)"', mod()):
+        if tok not in out:
+            out.append(tok)
+    if not out:
+        die("shadowsocks.sh 里找不到 method= 赋值（方法枚举必须从真源生成）")
+    return out
+
+
+def congestion_values():
+    """tuic.sh add_config 里 case "$congestion" 的各支, 归一化 new-reno → new_reno。"""
+    toks = case_tokens(func_body("add_config", mod()), '"$congestion"')
+    out = []
+    for t in toks:
+        t = "new_reno" if t == "new-reno" else t
+        if t not in out:
+            out.append(t)
+    if not out:
+        die("tuic.sh 里找不到 home 拥塞控制枚举")
+    return out
+
+
+def refresh():
+    """按**当前** proto 重算协议相关的枚举/默认值。"""
+    global SP, CERT_VALUES, METHOD_VALUES, CONG_VALUES, MODP, _MOD, _MODP
+    SP = SPECS[proto]
+    MODP = os.path.join(confdir, proto + ".sh")
+    _MOD = None
+    _MODP = None
+    CERT_VALUES = cert_values() if SP["cert"] else []
+    if SP["cert"] and SP["cert_default"] not in CERT_VALUES:
+        die("默认证书档 %s 不在 %s.sh 的 ask_cert 取值里" % (SP["cert_default"], proto))
+    METHOD_VALUES = method_values() if proto == "shadowsocks" else []
+    CONG_VALUES = congestion_values() if proto == "tuic" else []
+
+
+def set_proto(p):
+    global proto
+    proto = p
+    refresh()
+
+
+def prepare(p):
+    """按最终协议准备字段表: create/schema/plan 都必须先过它。"""
+    global FIELDS, NAMES
+    set_proto(p)
+    FIELDS = build_fields()
+    NAMES = [f["name"] for f in FIELDS]
+    return FIELDS
+
+
+FIELDS = []
+NAMES = []
 
 
 def preset_rows():
@@ -1926,7 +2073,7 @@ PRESET_CERT = {
 }
 
 
-def build_presets():
+def build_presets(names):
     out = []
     for parts in preset_rows():
         if parts[0] != proto:
@@ -1936,39 +2083,42 @@ def build_presets():
         desc, tag = parts[7], parts[8]
         extra = parts[9] if len(parts) > 9 else ""
         params = {}
-        if tr:
+        # 只映射该协议**真的有**的字段; "无" 是内核预置表里"该协议没这个维度"的占位符
+        if tr and tr != "无" and "transport" in names:
             trv = "http" if tr == "h2" else tr
             if trv not in TR_VALUES:
                 die("预置 %s 的传输 %r 不在内核传输白名单里" % (pid, tr))
             params["transport"] = trv
-        if mux:
+        if mux and mux != "无" and "mux" in names:
             params["mux"] = (mux != "off")
-        if flow:
-            fv = "vision" if "vision" in flow else flow
-            if fv not in FLOW_VALUES:
-                die("预置 %s 的流控 %r 不在 flow 白名单里" % (pid, flow))
-            params["flow"] = fv
-        if cert:
+        if flow and flow != "无":
+            if "flow" in names:
+                fv = "vision" if "vision" in flow else flow
+                if fv not in FLOW_VALUES:
+                    die("预置 %s 的流控 %r 不在 flow 白名单里" % (pid, flow))
+                params["flow"] = fv
+            elif "padding" in names and "pad" in flow:
+                # anytls 预置表的这一列放的是 padding 标记, 不是 flow
+                params["padding"] = "explicit"
+        if cert and cert != "无" and "cert" in names:
             if cert not in PRESET_CERT:
                 die("预置 %s 的证书档 %r 没有映射（内核新增了证书档?）" % (pid, cert))
-            params["cert"] = PRESET_CERT[cert]
-        if extra == "ech":
-            params["ech"] = True
+            cv = PRESET_CERT[cert]
+            if cv in CERT_VALUES:
+                params["cert"] = cv
+        if extra:
+            if "ech" in extra and "ech" in names:
+                params["ech"] = True
+            if "pad" in extra and "padding" in names:
+                params["padding"] = "explicit"
         item = {"id": pid, "label": label, "params": params, "note": desc, "tag": tag}
         if params.get("cert") == "real":
             item["requires"] = ["cert_file", "key_file"]
-        if extra and extra != "ech":
-            item["extra"] = extra
         out.append(item)
-    if not out:
-        die("SB_PRESETS 里没有 %s 的预置行" % proto)
     return out
 
 
-# ---------------- 字段表（顺序=渲染顺序=used_defaults 顺序） ----------------
-# default = create 的**非交互基线**（改动前 kctl.sh 里钉住的 SB_ARG_* 值）,
-# 不是第二份默认值表; null = 内核自己决定（自动挑端口/随机路径/域名池…）。
-FIELDS = []
+# ---------------- 字段表（按协议各生成一份） ----------------
 EXCLUDED = [
     {"name": "frag_delay",
      "reason": "只在前置 fragment=1 之后被 sb_arg FRAG_DELAY 读取的子旋钮, 无独立守卫"},
@@ -1978,109 +2128,184 @@ EXCLUDED = [
      "reason": "只在 mux=1 之后被读的档位子参数, 无独立守卫/校验"},
     {"name": "mux_maxstr",
      "reason": "只在 mux=1 之后被读的档位子参数, 无独立守卫/校验"},
+    {"name": "hop",
+     "reason": "hysteria2 的 UDP 端口跳跃要改 iptables DNAT, 非交互 create 不做(交互菜单仍可用)"},
 ]
 
 
-def fld(name, label, typ, default, group, help, **kw):
-    d = {"name": name, "label": label, "type": typ, "default": default,
-         "required": False, "group": group, "help": help}
-    d.update(kw)
-    FIELDS.append(d)
+def build_fields():
+    names = set()
+    F = []
+
+    def fld(name, label, typ, default, group, help, **kw):
+        d = {"name": name, "label": label, "type": typ, "default": default,
+             "required": False, "group": group, "help": help}
+        d.update(kw)
+        F.append(d)
+        names.add(name)
+
+    fld("port", "监听端口", "port", None, "basic",
+        "留空=内核自挑一个空闲端口。写死时必须是本机未监听、也未被已有节点占用的端口，"
+        "否则 CONFLICT(4)。范围 1024-65535（1-1023 是特权端口，内核自己也会拒）。",
+        min=1024, max=65535)
+    fld("server_name", "节点名前缀", "text", None, "basic",
+        "分享链接/节点名里的服务器标识（等价简写 --prefix）。留空=不覆盖内核默认"
+        "（非交互建出来的名字就是节点 tag 本身）；给了值才会在节点名前加这个标识。"
+        "只允许字母/数字/._-。不落盘 share-state，不会改掉面板里已有的机器名。")
+    fld("server_addr", "对外地址", "text", "auto", "basic",
+        "客户端产物里写哪个地址（等价简写 --server-addr）。auto=本机 IPv4、没有就查一次公网；"
+        "也可以直接给 IPv4/IPv6 字面量。")
+    if SP["access"]:
+        fld("access_mode", "接入方式", "enum", "direct", "basic",
+            "direct=监听对外地址；cdn=监听 0.0.0.0 供 Cloudflare 回源；cdn-nginx=监听 127.0.0.1 由 Nginx 转发。"
+            "只有 ws/grpc/http/httpupgrade + 真证书才真能走 CDN，否则内核回落 direct 并告警"
+            "（Reality 一律 direct：Cloudflare 在边缘就终止了 TLS）。",
+            values=ACCESS_VALUES)
+    if SP["cert"]:
+        _cert_help = {
+            "vless": "reality=Reality（无证书，密钥对/short_id 自动生成）；self=现场自签（客户端需 insecure/pin）；"
+                     "real=复用已有真证书（必须同时给 cert_file/key_file）。",
+            "trojan": "reality=Reality（无证书，密钥对/short_id 自动生成）；self=现场自签（客户端需 insecure/pin）；"
+                      "real=复用已有真证书（必须同时给 cert_file/key_file）。Trojan 的 Reality 只在裸 TCP 下可用。",
+            "hysteria2": "self=现场自签（客户端用 SPKI pin 校验）；real=复用已有真证书（必须同时给 cert_file/key_file）。"
+                         "hysteria2 没有 Reality 选项。",
+            "tuic": "self=现场自签（客户端 insecure）；real=复用已有真证书（必须同时给 cert_file/key_file）。"
+                    "TUIC 没有 Reality 选项。",
+            "anytls": "reality=AnyTLS+Reality（免证书，仅 sing-box 客户端可用，不产 mihomo YAML）；"
+                      "self=现场自签（pin）；real=复用已有真证书（必须同时给 cert_file/key_file）。",
+        }[proto]
+        fld("cert", "证书模式", "enum", SP["cert_default"], "security", _cert_help,
+            values=CERT_VALUES)
+    if proto != "shadowsocks":
+        _dom_help = {
+            "vless": "reality 时=握手目标站点（必须真实可解析，留空内核从域名池现取并回落 www.oracle.com 一类真实站点）；"
+                     "self 时=自签 CN/SAN（留空随机域名）；real 时=覆盖从证书里解析出的 SNI。",
+            "trojan": "reality 时=握手目标站点（必须真实可解析）；self 时=自签 CN/SAN（留空随机域名）；"
+                      "real 时=覆盖从证书里解析出的 SNI。",
+            "hysteria2": "self 时=自签证书的 CN/SAN（留空随机域名）；real 时=覆盖从证书里解析出的 SNI。",
+            "tuic": "self 时=自签证书的 CN/SAN（留空随机域名）；real 时=覆盖从证书里解析出的 SNI。",
+            "anytls": "reality 时=握手目标站点（必须真实可解析）；self 时=自签 CN/SAN（留空随机域名）；"
+                      "real 时=覆盖从证书里解析出的 SNI。",
+        }[proto]
+        fld("domain", "域名 / 证书名", "domain", None, "security", _dom_help)
+    if SP["cert"]:
+        fld("cert_file", "证书文件", "path", None, "cert",
+            "cert=real 时必填，必须指向已存在的 .crt/.pem（适配层先查文件存在，避免把内核错误变成 INTERNAL）。",
+            show_if={"cert": ["real"]}, required_if={"cert": ["real"]})
+        fld("key_file", "私钥文件", "path", None, "cert",
+            "cert=real 时必填，与 cert_file 成对。",
+            show_if={"cert": ["real"]}, required_if={"cert": ["real"]})
+    if SP["transport"]:
+        fld("transport", "传输", "enum", "tcp", "transport",
+            "tcp=裸 TCP（sing-box 里整个省略 transport 字段，不存在 \"tcp\" 类型）；"
+            "ws/grpc/http/httpupgrade=HTTP 类传输。",
+            values=TR_VALUES)
+        fld("tr_path", "传输路径", "path", None, "transport",
+            "ws/http/httpupgrade 的 path，必须以 / 开头。留空=内核随机生成 /<8 位 hex>。"
+            "httpupgrade 是精确匹配，path 里不能带 ?ed=（会 404）。",
+            show_if={"transport": ["ws", "http", "httpupgrade"]})
+        fld("tr_svc", "gRPC service_name", "text", None, "transport",
+            "grpc 的 service_name。留空=内核随机生成 grpc<6 位 hex> —— 每个节点必须不同，"
+            "否则 CDN 片段里会出现重复 location，nginx 直接起不来。",
+            show_if={"transport": ["grpc"]})
+        fld("tr_host", "Host 头", "text", None, "transport",
+            "HTTP 类传输的 Host（服务端用它做 Host 校验，客户端用它发 Host 头）。"
+            "留空=取证书域名（Reality 时就是握手域名）。",
+            show_if={"transport": ["ws", "grpc", "http", "httpupgrade"]})
+    if proto == "shadowsocks":
+        fld("method", "加密方法", "enum", None, "basic",
+            "SS2022 只有内核真实支持的三种。留空=按 CPU 架构自动选（x86 用 aes-128-gcm，ARM 用 chacha20）。"
+            "PSK 长度必须匹配: aes-128 需 16 字节 base64，其余需 32 字节。",
+            values=METHOD_VALUES)
+        fld("key", "预共享密钥 (PSK)", "text", None, "security",
+            "base64 形式的 PSK。留空=内核按方法随机生成（16/32 字节）。给了 key 就必须同时给 method，"
+            "否则长度无法校验（错长度会建出连不上的节点）。**密钥不回显**：回执里只报字段名。",
+            secret=True)
+    if proto == "hysteria2":
+        fld("up_mbps", "上行速率提示 (Mbps)", "int", None, "advanced",
+            "给内核的链路速率提示（不是限速）。留空=内核默认 60。整数 1-100000。",
+            min=1, max=100000, advanced=True)
+        fld("down_mbps", "下行速率提示 (Mbps)", "int", None, "advanced",
+            "给内核的链路速率提示（不是限速）。留空=内核默认 200。整数 1-100000。",
+            min=1, max=100000, advanced=True)
+        fld("obfs", "obfs 混淆 (salamander)", "bool", False, "advanced",
+            "true=开启 salamander 混淆（密码由内核随机生成并写进两端产物）。"
+            "false=不写 obfs 字段（不写 obfs 才是无混淆的安全写法：旧版无条件吐空 obfs 参数会把 mihomo 整个订阅打成 0 节点）。",
+            advanced=True)
+    if proto == "tuic":
+        fld("congestion", "拥塞控制", "enum", "bbr", "advanced",
+            "内核只认 bbr/cubic/new_reno 三个值（学术写法 new-reno 会在 initialize 阶段直接失败）。"
+            "留空=内核默认 bbr。",
+            values=CONG_VALUES, advanced=True)
+    if proto == "anytls":
+        fld("padding", "流量填充 (padding_scheme)", "text", None, "advanced",
+            "default/none=不写该字段，交给内核自带方案；explicit=显式写入内核默认方案；"
+            "其它值当作自定义方案正文（用字面 \\n 表示换行）。每行一条规则，如 stop=8 / 0=30-30。",
+            advanced=True)
+        fld("idle_check", "空闲会话检查间隔 (秒)", "int", None, "advanced",
+            "客户端产物字段 idle_session_check_interval。留空/0 = 不写, 用 sing-box 默认 30s。",
+            min=0, max=86400, advanced=True)
+        fld("idle_timeout", "空闲会话超时 (秒)", "int", None, "advanced",
+            "客户端产物字段 idle_session_timeout。留空/0 = 不写, 用 sing-box 默认 30s。",
+            min=0, max=86400, advanced=True)
+        fld("min_idle", "最少保留空闲会话数", "int", None, "advanced",
+            "客户端产物字段 min_idle_session。留空/0 = 不写, 用 sing-box 默认 0。",
+            min=0, max=86400, advanced=True)
+    fld("listen_addr", "监听地址", "text", None, "advanced",
+        "服务端 bind 地址。留空=内核默认 \"%s\"（IPv4+IPv6 双栈）。"
+        "CDN 模式下实际值由 access_mode 决定，这里给了也会被覆盖。" % LISTEN_DEFAULT,
+        advanced=True)
+    if SP["flow"]:
+        fld("flow", "流控 (XTLS Vision)", "enum", "vision", "advanced",
+            "vision=落盘 flow=%s（Reality 的正路）；none=不开（留给 multiplex）。"
+            "只在 cert=reality 且 transport=tcp 时真正生效，且与 mux 互斥（内核强制关 mux）。"
+            % FLOW_APPLIED,
+            values=FLOW_VALUES, advanced=True, show_if={"cert": ["reality"]})
+    if SP["mux"]:
+        fld("mux", "多路复用 (multiplex)", "bool", False, "advanced",
+            "true=用内核默认档位（video: 2 连接/2 流起/单连接 16 流）开启。"
+            "vless 下与 flow=vision 互斥（内核自动关闭）。", advanced=True)
+    if SP["fragment"]:
+        fld("fragment", "TLS 分片 (fragment)", "bool", False, "advanced",
+            "true=切开 ClientHello 并插随机延时，抗按首包特征的 DPI。代价：每个 ClientHello 多 10~20ms，"
+            "少数中间设备对分片 TLS 有 bug。只影响客户端产物；Reality/ECH 节点不需要。", advanced=True)
+    if SP["ech"]:
+        fld("ech", "ECH (加密 ClientHello)", "bool", False, "advanced",
+            "非交互路径内核当前只认关闭：传 true 会打印告警并按关闭处理"
+            "（ECH 需要按 CDN/直连两种模式生成密钥材料，只有交互菜单里有）。", advanced=True)
+    if SP["utls"]:
+        fld("utls_fp", "uTLS 指纹", "enum", UTLS_DEFAULT, "advanced",
+            "客户端 ClientHello 指纹。白名单是内核逐个 sing-box check 实测通过的子集（%d 个）；"
+            "不在表里的值适配层直接拒 —— 内核自己会静默回落 %s，机器调用方拿不到错就发现不了。"
+            % (len(UTLS_VALUES), UTLS_DEFAULT),
+            values=UTLS_VALUES, advanced=True)
+    fld("preset", "预置方案", "text", "none", "preset",
+        "非交互路径内核**一律忽略**此值（sb_ask_preset 有 SB_ARG_PRESET 守卫直接 return），"
+        "预置只用于前端把 presets[] 的 params 预填进表单；传什么都不会改变节点形态。", advanced=True)
+    return F
 
 
-fld("port", "监听端口", "port", None, "basic",
-    "留空=内核自挑一个空闲端口。写死时必须是本机未监听、也未被已有节点占用的端口，"
-    "否则 CONFLICT(4)。范围 1024-65535（1-1023 是特权端口，内核自己也会拒）。",
-    min=1024, max=65535)
-fld("server_name", "节点名前缀", "text", "SB", "basic",
-    "分享链接/节点名里的服务器标识（等价简写 --prefix）。只允许字母/数字/._-。"
-    "不落盘 share-state，不会改掉面板里已有的机器名。")
-fld("server_addr", "对外地址", "text", "auto", "basic",
-    "客户端产物里写哪个地址（等价简写 --server-addr）。auto=本机 IPv4、没有就查一次公网；"
-    "也可以直接给 IPv4/IPv6 字面量。")
-fld("access_mode", "接入方式", "enum", "direct", "basic",
-    "direct=监听对外地址；cdn=监听 0.0.0.0 供 Cloudflare 回源；cdn-nginx=监听 127.0.0.1 由 Nginx 转发。"
-    "只有 ws/grpc/http/httpupgrade + 真证书才真能走 CDN，否则内核回落 direct 并告警"
-    "（Reality 一律 direct：Cloudflare 在边缘就终止了 TLS）。",
-    values=ACCESS_VALUES)
-fld("cert", "证书模式", "enum", "reality", "security",
-    "reality=Reality（无证书，密钥对/short_id 自动生成）；self=现场自签（客户端需 insecure/pin）；"
-    "real=复用已有真证书（必须同时给 cert_file/key_file，且 CDN 只认真证书）。"
-    "注：交互菜单的默认是 self（2），非交互 create 的基线是 reality —— 这是既有行为，不是这里新加的默认。",
-    values=CERT_VALUES)
-fld("domain", "域名 / Reality 握手目标", "domain", None, "security",
-    "reality 时=握手目标站点（必须真实可解析，留空内核从域名池现取并回落 www.oracle.com 一类真实站点）；"
-    "self 时=自签 CN/SAN（留空随机域名）；real 时=覆盖从证书里解析出的 SNI。")
-fld("cert_file", "证书文件", "path", None, "cert",
-    "cert=real 时必填，必须指向已存在的 .crt/.pem（适配层先查文件存在，避免把内核错误变成 INTERNAL）。",
-    show_if={"cert": ["real"]}, required_if={"cert": ["real"]})
-fld("key_file", "私钥文件", "path", None, "cert",
-    "cert=real 时必填，与 cert_file 成对。",
-    show_if={"cert": ["real"]}, required_if={"cert": ["real"]})
-fld("transport", "传输", "enum", "tcp", "transport",
-    "tcp=裸 TCP（sing-box 里整个省略 transport 字段，不存在 \"tcp\" 类型）；"
-    "ws/grpc/http/httpupgrade=HTTP 类传输。Reality 只配 tcp 能连上（配 ws 内核只告警）。",
-    values=TR_VALUES)
-fld("tr_path", "传输路径", "path", None, "transport",
-    "ws/http/httpupgrade 的 path，必须以 / 开头。留空=内核随机生成 /<8 位 hex>。"
-    "httpupgrade 是精确匹配，path 里不能带 ?ed=（会 404）。",
-    show_if={"transport": ["ws", "http", "httpupgrade"]})
-fld("tr_svc", "gRPC service_name", "text", None, "transport",
-    "grpc 的 service_name。留空=内核随机生成 grpc<6 位 hex> —— 每个节点必须不同，"
-    "否则 CDN 片段里会出现重复 location，nginx 直接起不来。",
-    show_if={"transport": ["grpc"]})
-fld("tr_host", "Host 头", "text", None, "transport",
-    "HTTP 类传输的 Host（服务端用它做 Host 校验，客户端用它发 Host 头）。"
-    "留空=取证书域名（Reality 时就是握手域名）。",
-    show_if={"transport": ["ws", "grpc", "http", "httpupgrade"]})
-fld("listen_addr", "监听地址", "text", None, "advanced",
-    "服务端 bind 地址。留空=内核默认 \"%s\"（IPv4+IPv6 双栈）。"
-    "CDN 模式下实际值由 access_mode 决定，这里给了也会被覆盖。" % LISTEN_DEFAULT,
-    advanced=True)
-fld("flow", "流控 (XTLS Vision)", "enum", "vision", "advanced",
-    "vision=落盘 flow=%s（Reality 的正路）；none=不开（留给 multiplex）。"
-    "只在 cert=reality 且 transport=tcp 时真正生效，且与 mux 互斥（内核强制关 mux）。"
-    % FLOW_APPLIED,
-    values=FLOW_VALUES, advanced=True, show_if={"cert": ["reality"]})
-fld("mux", "多路复用 (multiplex)", "bool", False, "advanced",
-    "true=用内核默认档位（video: 2 连接/2 流起/单连接 16 流）开启。"
-    "与 flow=vision 互斥（内核自动关闭）。", advanced=True)
-fld("fragment", "TLS 分片 (fragment)", "bool", False, "advanced",
-    "true=切开 ClientHello 并插随机延时，抗按首包特征的 DPI。代价：每个 ClientHello 多 10~20ms，"
-    "少数中间设备对分片 TLS 有 bug。只影响客户端产物；Reality/ECH 节点不需要。", advanced=True)
-fld("ech", "ECH (加密 ClientHello)", "bool", False, "advanced",
-    "非交互路径内核当前只认关闭：传 true 会打印告警并按关闭处理"
-    "（ECH 需要按 CDN/直连两种模式生成密钥材料，只有交互菜单里有）。", advanced=True)
-fld("utls_fp", "uTLS 指纹", "enum", UTLS_DEFAULT, "advanced",
-    "客户端 ClientHello 指纹。白名单是内核逐个 sing-box check 实测通过的子集（%d 个）；"
-    "不在表里的值适配层直接拒 —— 内核自己会静默回落 %s，机器调用方拿不到错就发现不了。"
-    % (len(UTLS_VALUES), UTLS_DEFAULT),
-    values=UTLS_VALUES, advanced=True)
-fld("preset", "预置方案", "text", "none", "preset",
-    "非交互路径内核**一律忽略**此值（sb_ask_preset 有 SB_ARG_PRESET 守卫直接 return），"
-    "预置只用于前端把 presets[] 的 params 预填进表单；传什么都不会改变节点形态。", advanced=True)
-
-
-def schema_data(prs):
+def schema_data():
     return {
         "kernel": "sing-box",
         "proto": proto,
-        "protocol_label": proto.upper(),
+        "protocol_label": SP["label"],
         "fields": FIELDS,
-        "presets": prs,
+        "presets": build_presets(set(NAMES)),
         "params_only_keys": ["proto"],
-        "generated": ["uuid"],
+        "generated": SP["generated"],
         "excluded_args": EXCLUDED,
         "meta": {
             "schema": int(schema_v),
             "kernel_version": kver,
             "source": {
-                "params": "%s（sb_arg 守卫 + vless.sh ask_cert 的 SB_ARG_CERT 分支）" % rel(LIBP),
+                "params": "%s（sb_arg 守卫）+ %s 的 ask_cert 非交互分支" % (rel(LIBP), rel(MODP)),
                 "protocol": rel(MODP),
                 "presets": "%s 的 SB_PRESETS（按 proto 过滤）" % rel(LIBP),
             },
-            "defaults": "create 的非交互基线（改动前 kctl.sh 里钉住的 SB_ARG_* 值）；null = 内核自己决定",
-            "enums": "transport/utls 取 lib.sh 数组, cert/access_mode/flow 取各自 case 分支, 无手抄",
+            "defaults": "create 的非交互基线（同一份生成器同时驱动 schema 与 create）；null = 内核自己决定",
+            "enums": "transport/utls 取 lib.sh 数组, cert/access_mode/flow 取各自 case 分支, "
+                     "method/congestion 取协议模块自身, 无手抄",
         },
     }
 
@@ -2090,18 +2315,34 @@ if mode == "schema":
         emit_error("UNSUPPORTED",
                    "协议 %s 未实现自定义建站（内核参数层当前只有: %s）" % (proto, " ".join(PROTOS)),
                    {"field": "proto", "protocols": PROTOS}, 3)
-    print(json.dumps(schema_data(build_presets()), ensure_ascii=False))
+    prepare(proto)
+    print(json.dumps(schema_data(), ensure_ascii=False))
     raise SystemExit(0)
 
-if mode == "parse":
-    if len(extras) < 3:
-        die("parse 模式需要 <proto> <params-json> <out-tsv>")
-    hint, raw, outfile = extras[0], extras[1], extras[2]
-    proto = hint.strip().lower() or proto
+if mode == "plan":
+    # create 消费的唯一一份元数据: 顺序 + 基线默认值 + 内核生成的凭据名 + 枚举
     if proto not in PROTOS:
         emit_error("UNSUPPORTED",
                    "协议 %s 尚未支持非交互创建（已支持: %s）" % (proto, " ".join(PROTOS)),
                    {"field": "proto", "protocols": PROTOS}, 3)
+    prepare(proto)
+    print(json.dumps({
+        "proto": proto,
+        "label": SP["label"],
+        "order": NAMES,
+        "defaults": {f["name"]: f["default"] for f in FIELDS},
+        "secret": [f["name"] for f in FIELDS if f.get("secret")],
+        "generated": SP["generated"],
+        "cert_values": CERT_VALUES,
+        "types": {f["name"]: f["type"] for f in FIELDS},
+    }, ensure_ascii=False))
+    raise SystemExit(0)
+
+if mode == "parse":
+    if len(extras) < 3:
+        die("parse 模式需要 <proto-hint> <params-json> <out-tsv>")
+    hint, raw, outfile = extras[0], extras[1], extras[2]
+    hint = (hint or "").strip().lower()
     try:
         obj = json.loads(raw)
     except Exception as exc:
@@ -2110,24 +2351,31 @@ if mode == "parse":
         emit_error("INVALID_ARGUMENT",
                    "--params 必须是 JSON 对象（形如 {\"transport\":\"ws\",\"tr_path\":\"/pcc-x\"}）",
                    {"field": None}, 2)
+    # proto 解析: --proto 旗标 > --params 里的 proto > 清单首项(vless)。
+    # 必须先定协议, 再按"该协议的字段表"校验 —— 否则 vless 的字段表会把
+    # shadowsocks 的 method 当成未知键。
+    pobj = str(obj.get("proto") or "").strip().lower()
+    proto = hint or pobj or (PROTOS[0] if PROTOS else "vless")
+    if proto not in PROTOS:
+        emit_error("UNSUPPORTED",
+                   "协议 %s 尚未支持非交互创建（已支持: %s）" % (proto, " ".join(PROTOS)),
+                   {"field": "proto", "protocols": PROTOS}, 3)
+    # 切到最终协议并重算枚举/默认值(模块级只读了 hint 协议的真源)
+    prepare(proto)
+    by_name = {f["name"]: f for f in FIELDS}
 
-    names = [f["name"] for f in FIELDS]
-    allowed = names + ["proto"]
+    allowed = NAMES + ["proto"]
     unknown = [k for k in obj if k not in allowed]
     if unknown:
         emit_error("INVALID_ARGUMENT",
-                   "未知参数: %s（--params 只接受 schema 字段: %s）" % (", ".join(unknown), ", ".join(allowed)),
+                   "未知参数: %s（--params 只接受 %s 的字段: %s）"
+                   % (", ".join(unknown), proto, ", ".join(allowed)),
                    {"field": unknown[0], "allowed": allowed}, 2)
 
-    by_name = {f["name"]: f for f in FIELDS}
     out, errors = {}, []
     for key, val in obj.items():
         if key == "proto":
-            if not isinstance(val, str) or val.strip().lower() not in PROTOS:
-                emit_error("UNSUPPORTED",
-                           "协议 %s 尚未支持非交互创建（已支持: %s）" % (val, " ".join(PROTOS)),
-                           {"field": "proto", "protocols": PROTOS}, 3)
-            out["proto"] = val.strip().lower()
+            out["proto"] = proto
             continue
         spec = by_name[key]
         typ = spec["type"]
@@ -2147,6 +2395,8 @@ if mode == "parse":
                 errors.append((key, "布尔值只接受 true/false（或 1/0/on/off）"))
         elif typ == "enum":
             tok = str(val).strip().lower()
+            if key == "congestion" and tok == "new-reno":
+                tok = "new_reno"          # 学术写法 → 内核枚举值
             if tok in spec["values"]:
                 out[key] = tok
             else:
@@ -2194,6 +2444,23 @@ if mode == "parse":
                     errors.append((key, "只接受 IPv4/IPv6 字面量（如 :: / 0.0.0.0 / 127.0.0.1）"))
                 else:
                     out[key] = tok
+            elif key == "key":
+                # SS2022 PSK: 必须是合法 base64, 且长度与算法匹配(错长度=建出来也连不上)
+                try:
+                    raw_k = base64.b64decode(tok, validate=True)
+                except Exception:
+                    errors.append((key, "必须是合法 base64（SS2022 PSK）"))
+                else:
+                    meth = str(obj.get("method") or "").strip()
+                    if not meth:
+                        errors.append(("method", "给了 key 就必须同时给 method（否则无法校验 PSK 长度）"))
+                    else:
+                        want = 16 if "aes-128" in meth else 32
+                        if len(raw_k) != want:
+                            errors.append((key, "%s 需要 %d 字节 PSK（实际 %d 字节）"
+                                                % (meth, want, len(raw_k))))
+                        else:
+                            out[key] = tok
             else:
                 out[key] = tok
     if errors:
@@ -2203,7 +2470,11 @@ if mode == "parse":
                    {"field": errors[0][0],
                     "errors": [{"field": k, "message": m} for k, m in errors]}, 2)
     with open(outfile, "w", encoding="utf-8") as fh:
+        # proto 行永远写: 调用方(--proto 为空时)靠它知道该用哪张字段表
+        fh.write("proto\t%s\n" % proto)
         for key, val in out.items():
+            if key == "proto":
+                continue
             fh.write("%s\t%s\n" % (key, val))
     raise SystemExit(0)
 
@@ -2225,7 +2496,7 @@ cmd_server_node_schema() {
   case " ${CREATE_PROTOS[*]} " in
     *" $proto "*) ;;
     *) _json_fail UNSUPPORTED "协议 $proto 未实现自定义建站（内核参数层当前只有: ${CREATE_PROTOS[*]}）" \
-         "{\"field\":\"proto\",\"protocols\":[\"${CREATE_PROTOS[0]}\"]}" 3 ;;
+         "{\"field\":\"proto\",\"protocols\":$(_protos_json)}" 3 ;;
   esac
 
   local out errf rc=0; errf=$(mktemp)
@@ -2240,17 +2511,8 @@ cmd_server_node_schema() {
   emit "$out" "ok"
 }
 
-# ------------------------------------------------------------------ server node create
-# 非交互建节点。这里只做四件事:
-#   1) 校验参数 (proto / port / domain / prefix / cert)
-#   2) 把每个问题的答案塞进 SB_ARG_* 环境变量, 调本项目**已有**的
-#      conf/<proto>.sh add_config (stdin 接 /dev/null) —— 不重写任何协议逻辑,
-#      写后校验 (backup → write_config → sb_check → 失败 rm -f) 也原样走它
-#   3) 从**落盘产物**里读回 tag / port / 路径 (不猜文件名, 不解析脚本输出)
-#   4) 输出单行 JSON
-# 退出码按 PCC 契约: 0 OK / 2 参数 / 3 不支持 / 4 冲突 / 1 内部 / 6 超时
-# (注意: 本命令的 CONFLICT=4、TIMEOUT=6 与文件头那份旧码表不同 —— 契约优先)
-CREATE_PROTOS=(vless)                # 当前实测通过的协议; 其它一律 UNSUPPORTED
+CREATE_PROTOS=(vless trojan shadowsocks hysteria2 tuic anytls)
+# 顺序就是能力表与报错里的顺序; vless 必须留在第 0 位(PCC 用 ${CREATE_PROTOS[0]} 兜底)。
 CREATE_TIMEOUT=120
 
 _create_port_busy() {  # $1=port -> 0 表示已被本机监听或被已有节点占用
@@ -2265,8 +2527,14 @@ _create_port_busy() {  # $1=port -> 0 表示已被本机监听或被已有节点
   return 1
 }
 
+_protos_json() {  # CREATE_PROTOS -> ["vless","trojan",...]（报错/能力表里的协议清单）
+  local p out=""
+  for p in "${CREATE_PROTOS[@]}"; do out="$out${out:+,}\"$p\""; done
+  printf '[%s]' "$out"
+}
+
 cmd_server_node_create() {
-  local proto="" port="" domain="" prefix="SB" cert="reality" flow="vision" saddr="auto"
+  local proto="" port="" domain="" prefix="SB" cert="" flow="" saddr="auto"
   local params_raw="" has_params=0 h_port=0 h_domain=0 h_prefix=0 h_cert=0 h_flow=0 h_saddr=0
   while (( $# )); do
     case "$1" in
@@ -2282,11 +2550,11 @@ cmd_server_node_create() {
     esac
   done
 
-  # ---- 自定义参数 (--params): 解析成"字段 → 规范化值" ----
-  # 规则与契约 §4.2(B) 一致:
-  #   * 键必须是 schema 字段名（proto 例外: 它是选择器，等价 --proto），
+  # ---- 自定义参数 (--params): 按**该协议自己的字段表**校验 ----
+  # 规则与契约 §1.3 一致:
+  #   * 键必须是该协议 schema 的字段名（proto 例外: 它是选择器，等价 --proto），
   #     未知键 → INVALID_ARGUMENT(2) 且 data.field 指名;
-  #   * 类型/枚举/范围在**调用内核之前**就校验（内核里若干非法值会静默回落
+  #   * 类型/枚举/范围在**调用内核之前**校验（内核里若干非法值会静默回落
   #     默认值，机器调用方拿不到错就等于假成功）;
   #   * 简写旗标覆盖 params 的同名字段（后写者赢），覆盖了谁回执在
   #     overridden_by_flags;
@@ -2297,7 +2565,7 @@ cmd_server_node_create() {
   if (( has_params )); then
     local _tsv _err rc=0 _c _m _d
     _tsv=$(mktemp)
-    _err="$(_node_py parse "${proto:-${CREATE_PROTOS[0]}}" "$params_raw" "$_tsv" 2>/dev/null)" || rc=$?
+    _err="$(_node_py parse "$proto" "$params_raw" "$_tsv" 2>/dev/null)" || rc=$?
     if (( rc != 0 )); then
       rm -f "$_tsv"
       _c=""; _m=""; _d=""
@@ -2316,7 +2584,47 @@ cmd_server_node_create() {
     [[ -n "$proto" || -z "$_p_param" ]] || proto="$_p_param"
   fi
 
-  # ---- 合并: 简写旗标 (后写者赢) > params > 内核/create 基线 ----
+  [[ -n "$proto" ]] || _json_fail INVALID_ARGUMENT "缺少 --proto（或 --params 里的 proto）" "null" 2
+  local ok_proto="false" p
+  for p in "${CREATE_PROTOS[@]}"; do [[ "$p" == "$proto" ]] && ok_proto="true"; done
+  if [[ "$ok_proto" != "true" ]]; then
+    _json_fail UNSUPPORTED "协议 $proto 尚未支持非交互创建 (已支持: ${CREATE_PROTOS[*]})" \
+      "{\"protocols\":$(_protos_json)}" 3
+  fi
+  [[ "$(detect_role)" != "client" ]] || _json_fail UNSUPPORTED "当前实例是客户端角色，不能建服务端节点" "null" 3
+
+  # ---- 该协议的字段表/默认值: 与 schema 同一个生成器 (_node_py plan) ----
+  # bash 侧没有第二张默认值表, 所以不可能出现"schema 说默认 A, create 实际发 B"。
+  local plan planerr rc=0 em
+  planerr=$(mktemp)
+  plan="$(_node_py plan "$proto" 2>"$planerr")" || rc=$?
+  if (( rc != 0 )); then
+    em="$(tail -1 "$planerr" 2>/dev/null)"
+    rm -f "$planerr"
+    _json_fail INTERNAL "字段表真源解析失败: ${em:-未知错误}" "null" 1
+  fi
+  rm -f "$planerr"
+  [[ -n "$plan" ]] || _json_fail INTERNAL "字段表为空（拒绝凭空建节点）" "null" 1
+
+  local -a NS_ORDER=() NS_SECRET=() NS_GEN=()
+  local -A V=()                       # 字段 → create 基线(plan.defaults)
+  local _k _v
+  while IFS=$'\t' read -r _k _v; do
+    [[ -n "$_k" ]] || continue
+    V["$_k"]="$_v"
+    NS_ORDER+=("$_k")
+  done < <(jq -r '.order[] as $k | [$k, (.defaults[$k] | if . == null then "" elif . == true then "1" elif . == false then "0" else tostring end)] | @tsv' <<<"$plan")
+  while IFS= read -r p; do [[ -n "$p" ]] && NS_SECRET+=("$p"); done < <(jq -r '.secret[]?' <<<"$plan")
+  while IFS= read -r p; do [[ -n "$p" ]] && NS_GEN+=("$p"); done < <(jq -r '.generated[]?' <<<"$plan")
+  local cert_values cv_json has_flow="false"
+  cert_values=$(jq -r '.cert_values | join("|")' <<<"$plan")
+  cv_json=$(jq -c '.cert_values' <<<"$plan")
+  printf '%s\n' "${NS_ORDER[@]}" | grep -qx 'flow' && has_flow="true"
+  local order_s secret_s
+  order_s="${NS_ORDER[*]}"
+  secret_s="$(IFS=,; printf '%s' "${NS_SECRET[*]:-}")"
+
+  # ---- 合并: 简写旗标 (后写者赢) > params > plan.defaults ----
   local -a _flagged=()
   (( h_port ))   && _flagged+=(port)
   (( h_domain )) && _flagged+=(domain)
@@ -2324,7 +2632,6 @@ cmd_server_node_create() {
   (( h_cert ))   && _flagged+=(cert)
   (( h_flow ))   && _flagged+=(flow)
   (( h_saddr ))  && _flagged+=(server_addr)
-  local _k
   for _k in ${_flagged[@]+"${_flagged[@]}"}; do
     [[ -n "${PV[$_k]:-}" ]] && overridden+=("$_k")
   done
@@ -2336,22 +2643,15 @@ cmd_server_node_create() {
   (( h_saddr ))  && PV[server_addr]="$saddr"
   port="${PV[port]:-}";     domain="${PV[domain]:-}"
   prefix="${PV[server_name]:-SB}"
-  cert="${PV[cert]:-reality}"; flow="${PV[flow]:-vision}"; saddr="${PV[server_addr]:-auto}"
+  cert="${PV[cert]:-${V[cert]:-}}"
+  flow="${PV[flow]:-${V[flow]:-}}"
+  saddr="${PV[server_addr]:-auto}"
 
   # ---- 参数校验 (全部在动手之前) ----
-  [[ -n "$proto" ]] || _json_fail INVALID_ARGUMENT "缺少 --proto（或 --params 里的 proto）" "null" 2
-  local ok_proto="false" p
-  for p in "${CREATE_PROTOS[@]}"; do [[ "$p" == "$proto" ]] && ok_proto="true"; done
-  if [[ "$ok_proto" != "true" ]]; then
-    _json_fail UNSUPPORTED "协议 $proto 尚未支持非交互创建 (已支持: ${CREATE_PROTOS[*]})" \
-      "{\"protocols\":[\"${CREATE_PROTOS[0]}\"]}" 3
-  fi
-  [[ "$(detect_role)" != "client" ]] || _json_fail UNSUPPORTED "当前实例是客户端角色，不能建服务端节点" "null" 3
-
   if [[ -n "$port" ]]; then
     [[ "$port" =~ ^[0-9]+$ ]] || _json_fail INVALID_ARGUMENT "端口必须是数字: $port" "null" 2
     (( 10#$port >= 1024 && 10#$port <= 65535 )) \
-      || _json_fail INVALID_ARGUMENT "端口范围 1024-65535: $port" "null" 2
+      || _json_fail INVALID_ARGUMENT "端口范围 1024-65535: $port" '{"field":"port"}' 2
     port=$(( 10#$port ))
     if _create_port_busy "$port"; then
       _json_fail CONFLICT "端口 $port 已被占用" "{\"port\":$port}" 4
@@ -2359,20 +2659,21 @@ cmd_server_node_create() {
   fi
   if [[ -n "$domain" ]]; then
     [[ "$domain" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ && "$domain" == *.* ]] \
-      || _json_fail INVALID_ARGUMENT "域名不合法: $domain" "null" 2
+      || _json_fail INVALID_ARGUMENT "域名不合法: $domain" '{"field":"domain"}' 2
   fi
   [[ "$prefix" =~ ^[A-Za-z0-9._-]+$ ]] \
-    || _json_fail INVALID_ARGUMENT "节点前缀只允许字母/数字/._-: $prefix" "null" 2
-  # 简写 --cert 仍只收 reality|self（既有契约不变）; cert=real 只能从 --params 走，
-  # 因为那要求同时给出 cert_file/key_file 两个路径。
-  if (( h_cert )); then
-    case "$cert" in reality|self) ;;
-      *) _json_fail INVALID_ARGUMENT "--cert 只支持 reality|self（real 请用 --params）: $cert" "null" 2 ;;
+    || _json_fail INVALID_ARGUMENT "节点前缀只允许字母/数字/._-: $prefix" '{"field":"server_name"}' 2
+  # 证书档位按协议校验: 只接受该协议 ask_cert 里真实存在的档位
+  # (shadowsocks 根本没有 cert 字段; hysteria2/tuic 没有 reality)。
+  if [[ -n "$cert" ]]; then
+    [[ -n "$cert_values" ]] \
+      || _json_fail INVALID_ARGUMENT "协议 $proto 没有证书选项, 不能给 cert" '{"field":"cert"}' 2
+    case "|$cert_values|" in
+      *"|$cert|"*) ;;
+      *) _json_fail INVALID_ARGUMENT "证书模式只支持 ${cert_values}（$proto）: $cert" \
+           "{\"field\":\"cert\",\"values\":$cv_json}" 2 ;;
     esac
   fi
-  case "$cert" in reality|self|real) ;;
-    *) _json_fail INVALID_ARGUMENT "证书模式只支持 reality|self|real: $cert" '{"field":"cert"}' 2 ;;
-  esac
   if [[ "$cert" == "real" ]]; then
     [[ -n "${PV[cert_file]:-}" ]] \
       || _json_fail INVALID_ARGUMENT "cert=real 需要 cert_file（复用已有真证书必须给证书与私钥路径）" \
@@ -2381,9 +2682,17 @@ cmd_server_node_create() {
       || _json_fail INVALID_ARGUMENT "cert=real 需要 key_file" \
            '{"field":"key_file","required_if":{"cert":["real"]}}' 2
   fi
-  case "$flow" in vision|none) ;; *) _json_fail INVALID_ARGUMENT "--flow 只支持 vision|none: $flow" "null" 2 ;; esac
+  if (( h_flow )) && [[ "$has_flow" != "true" ]]; then
+    _json_fail INVALID_ARGUMENT "--flow 不适用: $proto 没有流控(flow)选项" '{"field":"flow"}' 2
+  fi
+  if [[ -n "$flow" && "$has_flow" == "true" ]]; then
+    case "$flow" in
+      vision|none) ;;
+      *) _json_fail INVALID_ARGUMENT "--flow 只支持 vision|none: $flow" '{"field":"flow"}' 2 ;;
+    esac
+  fi
   if [[ "$saddr" != "auto" ]]; then
-    [[ "$saddr" =~ ^[0-9A-Fa-f:.]+$ ]] || _json_fail INVALID_ARGUMENT "服务器地址不合法: $saddr" "null" 2
+    [[ "$saddr" =~ ^[0-9A-Fa-f:.]+$ ]] || _json_fail INVALID_ARGUMENT "服务器地址不合法: $saddr" '{"field":"server_addr"}' 2
   fi
 
   # ---- 环境前置条件 ----
@@ -2396,21 +2705,13 @@ cmd_server_node_create() {
   command -v jq >/dev/null 2>&1 || _json_fail INTERNAL "缺少 jq 依赖" "null" 1
   mkdir -p "$ROOT/out" "$ROOT/backup" 2>/dev/null
 
-  # ---- 字段最终值: 调用方值 > 内核/create 基线 ----
-  # 基线 = 改动前这里钉住的那些 SB_ARG_* 值，逐项相同（不是新默认值）；
-  # 基线为空的字段（port/domain/tr_path/tr_svc/tr_host/cert_file/key_file/
-  # listen_addr）**不发**环境变量，由内核自己决定。
-  local -A V=(
-    [cert]="reality" [transport]="tcp" [access_mode]="direct" [flow]="vision"
-    [mux]="0" [fragment]="0" [ech]="0" [utls_fp]="chrome" [preset]="none"
-    [server_addr]="auto" [server_name]="SB"
-  )
-  for _k in "${SB_NODE_FIELD_ORDER[@]}"; do
+  # ---- 字段最终值: 调用方值 > 该协议的 create 基线 ----
+  for _k in "${NS_ORDER[@]}"; do
     [[ -n "${PV[$_k]:-}" ]] && V["$_k"]="${PV[$_k]}"
   done
 
   # ---- 调已有 add_config (SB_ARG_* 参数层) ----
-  local log before after rc=0 newf tag port_out cfg
+  local log before after newf tag port_out cfg
   log=$(mktemp); before=$(mktemp); after=$(mktemp)
   find "$ROOT/config" -maxdepth 1 -name "$proto-*.json" -printf '%f\n' 2>/dev/null | sort >"$before"
 
@@ -2418,9 +2719,8 @@ cmd_server_node_create() {
     "SB_ROOT=$ROOT" "SB_CONFIG_DIR=$ROOT/config" "SB_OUT_DIR=$ROOT/out"
     "SB_BACKUP_DIR=$ROOT/backup" "SB_BIN=$bin" "SB_SERVICE=sing-box"
   )
-  # 字段 → SB_ARG_<NAME> 只差大小写（见文件上方字段表说明）。顺序固定成
-  # SB_NODE_FIELD_ORDER（= schema 的渲染顺序），自检脚本会断言两者一致。
-  for _k in "${SB_NODE_FIELD_ORDER[@]}"; do
+  # 字段 → SB_ARG_<NAME> 只差大小写。顺序固定成 plan.order（= schema 的渲染顺序）。
+  for _k in "${NS_ORDER[@]}"; do
     local _fv="${V[$_k]:-}"
     [[ -n "$_fv" ]] && env_args+=("SB_ARG_${_k^^}=$_fv")
   done
@@ -2438,12 +2738,12 @@ cmd_server_node_create() {
 
   local tailmsg; tailmsg=$(grep -v '^\[.*\]$' "$log" 2>/dev/null | tail -3 | tr '\n' ' ')
   local -a news=()
-  for p in "${new_files[@]}"; do news+=("$ROOT/config/$p"); done
+  for p in ${new_files[@]+"${new_files[@]}"}; do news+=("$ROOT/config/$p"); done
 
   if (( rc == 124 )); then
     # 超时 = 本次创建没有完成 (客户端产物可能只写了一半), 新增分片一律回滚,
     # 不给调用方留一个"报失败了却真存在"的幽灵节点。
-    for cfg in "${news[@]}"; do rm -f "$cfg"; done
+    for cfg in ${news[@]+"${news[@]}"}; do rm -f "$cfg"; done
     rm -f "$log"
     _json_fail TIMEOUT "创建节点超时 (>${CREATE_TIMEOUT}s)，已回滚新增配置" "null" 6
   fi
@@ -2479,9 +2779,10 @@ cmd_server_node_create() {
   rm -f "$log"
 
   # ---- 回执: used_defaults (哪些是你没填、我替你定的) + effective (实际生效值) ----
-  # used_defaults 只回字段名，不回值 —— uuid 这类凭据永远不出现在回执里。
-  local -a used=("uuid")
-  for _k in "${SB_NODE_FIELD_ORDER[@]}"; do
+  # used_defaults 只回字段名，不回值 —— uuid/password/PSK 这类凭据永远不出现在回执里。
+  local -a used=()
+  for p in ${NS_GEN[@]+"${NS_GEN[@]}"}; do used+=("$p"); done
+  for _k in "${NS_ORDER[@]}"; do
     [[ -n "${PV[$_k]:-}" ]] && continue
     case "$_k" in
       cert_file|key_file) ;;                # cert=real 时是 required_if，不走默认
@@ -2497,16 +2798,17 @@ cmd_server_node_create() {
 
   local _eff _usedf _overf _givenf
   _eff=$(mktemp); _usedf=$(mktemp); _overf=$(mktemp); _givenf=$(mktemp)
-  for _k in "${SB_NODE_FIELD_ORDER[@]}"; do
-    # effective 覆盖**全部**字段（空值 → null），调用方可以拿它跟 schema.fields 逐项对齐
+  for _k in "${NS_ORDER[@]}"; do
+    # effective 覆盖**该协议的全部字段**（空值 → null），调用方可以拿它跟
+    # schema.fields 逐项对齐; 别的协议的字段不会出现(不适用 ≠ 没生效)
     printf '%s\t%s\n' "$_k" "${V[$_k]:-}" >>"$_eff"
     [[ -n "${PV[$_k]:-}" ]] && printf '%s\n' "$_k" >>"$_givenf"
   done
-  printf '%s\n' "${used[@]}" >"$_usedf"
+  printf '%s\n' ${used[@]+"${used[@]}"} >"$_usedf"
   printf '%s\n' ${overridden[@]+"${overridden[@]}"} >"$_overf"
-  local receipt; receipt="$(python3 - "$proto" "$tag" "$port_out" "$cfg" "$_eff" "$_usedf" "$_overf" "$_givenf" <<'PY'
+  local receipt; receipt="$(python3 - "$proto" "$tag" "$port_out" "$cfg" "$_eff" "$_usedf" "$_overf" "$_givenf" "$order_s" "$secret_s" <<'PY'
 import json, os, sys
-proto, tag, port, cfg, efff, usedf, overf, givenf = sys.argv[1:9]
+proto, tag, port, cfg, efff, usedf, overf, givenf, order_s, secret_s = sys.argv[1:11]
 
 
 def lines(path):
@@ -2517,8 +2819,11 @@ def lines(path):
         return []
 
 
-# effective 覆盖全部字段: 空值 → null（"内核没写这个东西"本身就是要告诉调用方的信息）
-eff = {}
+order = [x for x in order_s.split() if x]
+secrets = set(x for x in secret_s.split(",") if x)
+
+# effective 只覆盖**该协议**的字段: 空值 → null（"内核没写这个东西"本身就是要告诉调用方的信息）
+eff = {k: None for k in order}
 for line in lines(efff):
     key, _, val = line.partition("\t")
     eff[key] = val if val != "" else None
@@ -2559,6 +2864,21 @@ try:
     eff["mux"] = bool((ib.get("multiplex") or {}).get("enabled"))
     if (tls.get("reality") or {}).get("enabled"):
         eff["cert"] = "reality"
+    # ---- 协议专属字段的回读（不回声请求值）----
+    if proto == "shadowsocks" and ib.get("method"):
+        eff["method"] = ib["method"]
+    if proto == "hysteria2":
+        eff["obfs"] = bool((ib.get("obfs") or {}).get("type"))
+    if proto == "tuic" and ib.get("congestion_control"):
+        eff["congestion"] = ib["congestion_control"]
+    if proto == "anytls":
+        pad = ib.get("padding_scheme")
+        if isinstance(pad, list):
+            eff["padding"] = "\n".join(pad) if pad else None
+        elif isinstance(pad, str):
+            eff["padding"] = pad or None
+        else:
+            eff["padding"] = None
     # 接入方式只能"反推": 直连也可能监听 0.0.0.0, 所以只在请求过 CDN 时校正
     if eff.get("access_mode") in ("cdn", "cdn-nginx"):
         listen = str(eff.get("listen_addr") or "")
@@ -2580,6 +2900,18 @@ try:
         eff["fragment"] = bool(ptls.get("fragment"))
         ech = ptls.get("ech")
         eff["ech"] = bool(ech.get("enabled")) if isinstance(ech, dict) else bool(ech)
+        if po.get("up_mbps") is not None:
+            eff["up_mbps"] = po["up_mbps"]      # 客户端侧值(与服务端对调, 见 hysteria2.sh 注释)
+        if po.get("down_mbps") is not None:
+            eff["down_mbps"] = po["down_mbps"]
+        for k, key in (("idle_check", "idle_session_check_interval"),
+                       ("idle_timeout", "idle_session_timeout"),
+                       ("min_idle", "min_idle_session")):
+            v = po.get(key)
+            if isinstance(v, str) and v.endswith("s") and v[:-1].isdigit():
+                eff[k] = int(v[:-1])
+            elif isinstance(v, int):
+                eff[k] = v
     except Exception:
         pass
 except Exception:
@@ -2608,10 +2940,46 @@ if "transport" in given and req.get("transport") not in (None, "tcp") \
                 % req.get("transport"))
 if "tr_path" in given and req.get("tr_path") and eff.get("transport") == "tcp":
     warn.append("tr_path 已忽略: transport=tcp 时 sing-box 没有 transport 字段")
+# ---- 协议专属字段: 请求了却没落盘 → 明说（不许静默降级）----
+for _k, _human in (("method", "加密方法"), ("congestion", "拥塞控制"),
+                   ("obfs", "obfs"), ("up_mbps", "上行速率提示"),
+                   ("down_mbps", "下行速率提示"), ("padding", "padding_scheme"),
+                   ("idle_check", "空闲会话检查间隔"), ("idle_timeout", "空闲会话超时"),
+                   ("min_idle", "最少保留空闲会话数")):
+    if _k not in given:
+        continue
+    _rq = req.get(_k)
+    _ef = eff.get(_k)
+    if _rq in (None, "", False):
+        continue
+    if _k == "padding":
+        # padding 允许内核改写成等价的默认方案, 只要求"落盘且非空"
+        if not _ef:
+            warn.append("padding_scheme 未落盘: 请求值没有写进配置")
+        continue
+    if isinstance(_rq, bool):
+        if bool(_ef) != _rq:
+            warn.append("%s 未生效: 请求 %s, 实际 %s" % (_human, _rq, _ef))
+        continue
+    if str(_ef) != str(_rq):
+        warn.append("%s 未生效: 请求 %s, 实际 %s" % (_human, _rq, _ef))
+
+# ---- effective 只保留本协议字段: 读回时顺手写的通用键(transport/flow/...)
+# 对 shadowsocks 这类没有该维度的协议要丢掉 —— "不适用"不该长成"没生效" ----
+eff = {k: eff.get(k) for k in order} if order else eff
+
+# ---- 凭据字段永不回显: key(SS2022 PSK) 这类 secret 一律置 null ----
+omitted = []
+for _s in secrets:
+    if _s in eff:
+        eff[_s] = None
+        omitted.append(_s)
 
 data = {"kernel": "sing-box", "node": tag, "protocol": proto,
         "port": eff.get("port") or int(port), "config": cfg,
         "used_defaults": lines(usedf), "effective": eff}
+if omitted:
+    data["secrets_omitted"] = omitted
 over = lines(overf)
 if over:
     data["overridden_by_flags"] = over
@@ -2625,14 +2993,148 @@ PY
   emit "$receipt" "created"
 }
 
+# ------------------------------------------------------------------ server node remove
+# 契约 §1.4。`--name` 只接受**节点 tag**（不是文件路径、不带 .json 后缀）：
+#   * 收到 `<tag>.json` 会归一化掉后缀（面板/脚本常把文件名当 name 传来），
+#     但含 `/` 的路径一律 INVALID_ARGUMENT —— 绝不许把它直接喂给文件系统；
+#   * tag 不存在 → NOT_FOUND(4) + data.id（幂等：第二次删还是 4，不是 0）。
+#
+# 清理逻辑**不在这里重写**：调协议模块的 `delete_by_tag` → lib.sh 的
+# `sb_delete_node_by_tag`（配置片段 / `sb_client-*` `sb_share-*` `sb_meta-*`
+# 前缀通配 / close_node_port / sb_check && sb_reload / sb_regen_aggregate /
+# sb_resync_cdn 全在里面，交互菜单走的是**同一份**）。
+# 不在本轮 CREATE_PROTOS 里的协议模块（vmess/naive/shadowtls/snell）没有
+# 非交互入口，这里直接调同一个 lib 函数 —— 仍然是那一份清理逻辑，不复制。
+cmd_server_node_remove() {
+  local name=""
+  while (( $# )); do
+    case "$1" in
+      --name) _need_value --name "$#" "${2:-}"; name="$2"; shift 2 ;;
+      --json) shift ;;
+      *) _json_fail INVALID_ARGUMENT "未知参数: $1（用法: server node remove --name <tag> --json）" "null" 2 ;;
+    esac
+  done
+  [[ -n "$name" ]] || _json_fail INVALID_ARGUMENT "缺少 --name <tag>（节点 tag，不是文件路径）" '{"field":"name"}' 2
+  # 归一化: 去 ./ 前缀与 .json 后缀; 路径与通配符一律拒绝
+  name="${name#./}"
+  if [[ "$name" == */* ]]; then
+    _json_fail INVALID_ARGUMENT "--name 只接受节点 tag, 不接受路径: $name" '{"field":"name"}' 2
+  fi
+  [[ "$name" == *.json ]] && name="${name%.json}"
+  [[ -n "$name" ]] || _json_fail INVALID_ARGUMENT "--name 归一化后为空" '{"field":"name"}' 2
+  [[ "$name" =~ ^[A-Za-z0-9._:-]+$ ]] \
+    || _json_fail INVALID_ARGUMENT "--name 含非法字符（只允许字母/数字/._:-）: $name" '{"field":"name"}' 2
+
+  # ---- 定位节点: 按 inbound tag 精确匹配（tag 才是稳定标识, 文件名只是载体）----
+  local cfg="" f iptag port="" itype="" confdir="" module="" bin="" deleted="false"
+  for f in "$ROOT"/config/*.json; do
+    [[ -f "$f" ]] || continue
+    iptag=$(jq -r '.inbounds[0].tag // empty' "$f" 2>/dev/null)
+    [[ "$iptag" == "$name" ]] && { cfg="$f"; break; }
+  done
+  if [[ -z "$cfg" ]]; then
+    _json_fail NOT_FOUND "节点不存在: $name（用 server nodes 查 tag）" "{\"id\":\"$name\"}" 4
+  fi
+  port=$(jq -r '.inbounds[0].listen_port // empty' "$cfg" 2>/dev/null)
+  itype=$(jq -r '.inbounds[0].type // empty' "$cfg" 2>/dev/null)
+  [[ -n "$itype" ]] || itype="${name%%[0-9]*}"
+
+  confdir="$(_node_conf_dir "$itype")" || confdir="$ROOT/conf"
+  [[ -f "$confdir/$itype.sh" ]] && module="$confdir/$itype.sh"
+  bin="$(bin_path)" || bin="$ROOT/sing-box"
+  [[ -x "$bin" ]] || _json_fail INTERNAL "未找到可执行的 sing-box 内核: $bin（先安装内核）" "null" 1
+  command -v jq >/dev/null 2>&1 || _json_fail INTERNAL "缺少 jq 依赖" "null" 1
+
+  # ---- 删前记账: 属于该节点的产物（三种前缀形态，与 lib.sh 口径一致）----
+  local -a before_files=()
+  local pat
+  for pat in "$cfg" \
+             "$ROOT/out/sb_share-$name".*  "$ROOT/out/sb_share-$name"-* \
+             "$ROOT/out/sb_client-$name".* "$ROOT/out/sb_client-$name"-* \
+             "$ROOT/out/sb_meta-$name".*   "$ROOT/out/sb_meta-$name"-*; do
+    for f in $pat; do [[ -f "$f" ]] && before_files+=("$f"); done
+  done
+
+  # ---- 执行删除: 优先走协议模块的非交互入口, 没有就用同一个 lib 函数 ----
+  local log rc=0
+  log=$(mktemp)
+  local -a envs=(
+    "SB_ROOT=$ROOT" "SB_CONFIG_DIR=$ROOT/config" "SB_OUT_DIR=$ROOT/out"
+    "SB_BACKUP_DIR=$ROOT/backup" "SB_BIN=$bin" "SB_SERVICE=sing-box"
+  )
+  if [[ -n "$module" ]] && grep -q '^delete_by_tag()' "$module" 2>/dev/null; then
+    ( cd "$ROOT" && env -i PATH="$PATH" HOME="${HOME:-/root}" "${envs[@]}" \
+        bash "$module" rmtag "$name" ) </dev/null >"$log" 2>&1 || rc=$?
+  else
+    ( cd "$ROOT" && env -i PATH="$PATH" HOME="${HOME:-/root}" "${envs[@]}" \
+        bash -c 'source "$1/lib.sh" && sb_delete_node_by_tag "$2"' _ "$confdir" "$name" ) \
+      </dev/null >"$log" 2>&1 || rc=$?
+  fi
+  local log_tail svc="unchanged"
+  grep -q "已重启生效\|服务已启动" "$log" 2>/dev/null && svc="restarted"
+  # 去掉终端颜色转义: 回执是要被机器解析的, 不能塞 ANSI 序列
+  log_tail=$(grep -v '^\[.*\]$' "$log" 2>/dev/null | sed -e 's/\x1b\[[0-9;]*m//g' \
+             | tr -d '\r' | tail -3 | tr '\n' ' ' | cut -c1-300)
+  rm -f "$log"
+
+  if (( rc == 4 )); then
+    _json_fail NOT_FOUND "节点不存在: $name（清理脚本报告 tag 不存在）" "{\"id\":\"$name\"}" 4
+  fi
+  if (( rc != 0 )); then
+    _json_fail INTERNAL "删除失败 (exit=$rc): $(printf '%s' "$log_tail" | cut -c1-300)" "{\"id\":\"$name\"}" 1
+  fi
+  [[ ! -f "$cfg" ]] && deleted="true"
+
+  # ---- 复核: 配置真的没了 / 端口真的不听了 / 整目录 check 仍 rc=0 ----
+  local port_closed="true" check_rc=0
+  if [[ -n "$port" ]]; then
+    if ss -ln 2>/dev/null | awk '{print $4}' | sed 's/.*[:]]*//' | grep -qx "$port"; then port_closed="false"; fi
+    if ss -lnu 2>/dev/null | awk '{print $4}' | sed 's/.*[:]]*//' | grep -qx "$port"; then port_closed="false"; fi
+  fi
+  "$bin" check -D "$ROOT" -C "$ROOT/config" >/dev/null 2>&1 || check_rc=$?
+
+  # ---- 回执 ----
+  local -a removed=()
+  for f in ${before_files[@]+"${before_files[@]}"}; do [[ -f "$f" ]] || removed+=("$f"); done
+  local data
+  data=$(python3 - "$name" "$deleted" "$cfg" "${port:-}" "$port_closed" "$svc" "$log_tail" "$check_rc" \
+              ${removed[@]+"${removed[@]}"} <<'PY'
+import json, sys
+name, deleted, cfg, port, port_closed, svc, log_tail, check_rc = sys.argv[1:9]
+removed = sys.argv[9:]
+data = {
+    "id": name,
+    "deleted": deleted == "true",
+    "config": cfg,
+    "port": int(port) if port.isdigit() else None,
+    "port_closed": port_closed == "true",
+    "files_removed": removed,
+    "service": svc,
+    "log_tail": log_tail,
+}
+print(json.dumps(data, ensure_ascii=False))
+PY
+)
+  [[ -n "$data" ]] || _json_fail INTERNAL "回执生成失败（内部）" "null" 1
+  # 复核不过就不许报成功（"假装删掉了"比删不掉更坏）
+  if [[ "$deleted" != "true" || "$port_closed" != "true" ]]; then
+    _json_fail INTERNAL "删除后复核未通过（配置仍在或端口仍在听）: $data" "$data" 1
+  fi
+  if (( check_rc != 0 )); then
+    _json_fail INTERNAL "删除后 sing-box check 未通过 (rc=$check_rc): $data" "$data" 1
+  fi
+  emit "$data" "deleted"
+}
+
 cmd_server_node() {
   local sub="${1:-}"; shift || true
   case "$sub" in
     schema) cmd_server_node_schema "$@" ;;
     create) cmd_server_node_create "$@" ;;
+    remove) cmd_server_node_remove "$@" ;;
     export) cmd_server_node_export "$@" ;;
     set-endpoint) cmd_server_node_set_endpoint "$@" ;;
-    "")     _json_fail INVALID_ARGUMENT "缺少 node 子命令 (schema|create|export)" "null" 2 ;;
+    "")     _json_fail INVALID_ARGUMENT "缺少 node 子命令 (schema|create|remove|export)" "null" 2 ;;
     *)      _json_fail UNSUPPORTED "server node $sub 未实现" "null" 3 ;;
   esac
 }

@@ -56,7 +56,9 @@ scan_certs() {
 }
 
 generate_cert() {
-    local dom; dom=$(safe_read "自签伪装域名" "$(random_domain)")
+    local dom
+    # 非交互只给 SB_ARG_DOMAIN 时也直接采用, 不再问
+    if ! dom=$(sb_arg DOMAIN); then dom=$(safe_read "自签伪装域名" "$(random_domain)"); fi
     [[ -z "$dom" || "$dom" == " " ]] && dom=$(random_domain)
     CERT_FILE="$CERT_DIR/cert-$dom.crt"
     KEY_FILE="$CERT_DIR/key-$dom.key"
@@ -76,20 +78,46 @@ generate_cert() {
 
 ask_cert() {
     local c f k
-    echo "证书方案：" >&2
-    echo "  1) 扫描本机已有证书 (CA可信)" >&2
-    echo "  2) 手动输入路径" >&2
-    echo "  3) 生成自签证书 (无需域名, 用 pin 校验)" >&2
-    # 预置方案点名要真证书时, 默认值落到 2 (手动输入路径)
-    local hdef=3 hhint=""
-    case "${SB_PRESET_CERT:-}" in
-        真证书|real) hdef=2; hhint=" (预置方案指定真证书, 请填 crt/key 路径)" ;;
-        selfsign)    hhint=" (预置方案指定自签)" ;;
-    esac
-    [[ -n "$hhint" ]] && echo -e "    ${MAGENTA}${hhint}${RESET}" >&2
-    read -r -p "  选择 (默认 ${hdef}): " c
-    c=$(clean_input "$c"); [[ -z "$c" ]] && c=$hdef
-    sb_batch_tls_override 2 c
+    # ---- 非交互层 (SB_ARG_CERT) ----
+    # kctl.sh server node create 用: 有值就直接定证书方案, 不打印菜单也不读 stdin;
+    # 未设置时下面的交互路径逐字不变。hysteria2 **没有 Reality** 可选, 只有:
+    #   self -> 自签 (SB_ARG_DOMAIN 可指定 CN, 否则随机域名, 客户端用 pin 校验)
+    #   real -> 复用已有真证书 (SB_ARG_CERT_FILE / SB_ARG_KEY_FILE 必填)
+    if sb_arg CERT >/dev/null; then
+        case "$(sb_arg CERT)" in
+            self) c=3 ;;
+            real) c=2 ;;
+            # 本协议没有 Reality 可选(内核有 reality 字段也不算"能建"), 明确拒绝而不是降级
+            *) print_error "SB_ARG_CERT 非法: $(sb_arg CERT) (本协议只支持 self|real)"; return 1 ;;
+        esac
+    else
+        echo "证书方案：" >&2
+        echo "  1) 扫描本机已有证书 (CA可信)" >&2
+        echo "  2) 手动输入路径" >&2
+        echo "  3) 生成自签证书 (无需域名, 用 pin 校验)" >&2
+        # 预置方案点名要真证书时, 默认值落到 2 (手动输入路径)
+        local hdef=3 hhint=""
+        case "${SB_PRESET_CERT:-}" in
+            真证书|real) hdef=2; hhint=" (预置方案指定真证书, 请填 crt/key 路径)" ;;
+            selfsign)    hhint=" (预置方案指定自签)" ;;
+        esac
+        [[ -n "$hhint" ]] && echo -e "    ${MAGENTA}${hhint}${RESET}" >&2
+        read -r -p "  选择 (默认 ${hdef}): " c
+        c=$(clean_input "$c"); [[ -z "$c" ]] && c=$hdef
+        sb_batch_tls_override 2 c
+    fi
+    # 非交互真证书 (SB_ARG_CERT=real): 直接用调用方给的一对文件, 不问也不扫。
+    if [[ "$c" == "2" ]] && sb_arg CERT_FILE >/dev/null; then
+        local _cf _kf _cd
+        _cf=$(sb_arg CERT_FILE); _kf=$(sb_arg KEY_FILE || true)
+        [[ -f "$_cf" && -f "$_kf" ]] || {
+            print_error "SB_ARG_CERT=real 需要 SB_ARG_CERT_FILE / SB_ARG_KEY_FILE 指向已存在的文件"; return 1; }
+        cert_not_expired "$_cf" || { print_error "证书已过期或无法读取: $_cf"; return 1; }
+        CERT_FILE="$_cf"; KEY_FILE="$_kf"; CERT_TRUSTED=true
+        _cd=$(sb_arg DOMAIN || true)
+        [[ -n "$_cd" ]] || _cd=$(extract_cert_domain "$_cf")
+        CERT_DOMAIN="$_cd"; return 0
+    fi
     case "$c" in
         2)
             # 批量用 batch 入口选好的证书; 交互模式列出本机证书让你选
@@ -208,7 +236,16 @@ add_config() {
     sb_ask_ech "$CERT_DOMAIN" direct
     local password="" mask="none"
     local oyn
-    if [[ -n "${SB_BATCH:-}" ]]; then
+    # ---- 非交互层 (SB_ARG_OBFS) ----
+    # 有值就直接定, 不打印菜单也不读 stdin; 未设置时下面的交互路径逐字不变。
+    # 非交互**只能开掩码密码由内核随机生成**这一支 —— 那是本模块唯一实现的 salamander 形态。
+    if sb_arg OBFS >/dev/null; then
+        case "$(sb_arg OBFS)" in
+            1|on|true|yes) oyn=y ;;
+            0|off|false|no) oyn=n ;;
+            *) print_error "SB_ARG_OBFS 非法: $(sb_arg OBFS) (布尔: 1/0)"; return 1 ;;
+        esac
+    elif [[ -n "${SB_BATCH:-}" ]]; then
         oyn=$(clean_input "${SB_BATCH_OBFS:-}")
         [[ -n "$oyn" ]] && oyn=y || oyn=n
     else
@@ -229,7 +266,20 @@ add_config() {
     local hy2_up="${SB_HY2_UP_MBPS:-60}" hy2_dn="${SB_HY2_DOWN_MBPS:-200}"
     [[ "$hy2_up" =~ ^[0-9]+$ && "$hy2_up" -gt 0 ]] || hy2_up=60
     [[ "$hy2_dn" =~ ^[0-9]+$ && "$hy2_dn" -gt 0 ]] || hy2_dn=200
-    if [[ -z "${SB_BATCH:-}" ]]; then
+    # ---- 非交互层 (SB_ARG_UP_MBPS / SB_ARG_DOWN_MBPS) ----
+    # 单位 Mbps, 正整数; 非法值直接拒(内核会静默接受 0/负数并按默认处理 -> 假成功)。
+    local _au _ad
+    if _au=$(sb_arg UP_MBPS); then
+        [[ "$_au" =~ ^[0-9]+$ && "$_au" -gt 0 ]] || { print_error "SB_ARG_UP_MBPS 非法: $_au (正整数 Mbps)"; return 1; }
+        hy2_up="$_au"
+    fi
+    if _ad=$(sb_arg DOWN_MBPS); then
+        [[ "$_ad" =~ ^[0-9]+$ && "$_ad" -gt 0 ]] || { print_error "SB_ARG_DOWN_MBPS 非法: $_ad (正整数 Mbps)"; return 1; }
+        hy2_dn="$_ad"
+    fi
+    if [[ -n "${SB_ARG_UP_MBPS:-}${SB_ARG_DOWN_MBPS:-}" ]]; then
+        print_info "HY2 带宽(非交互): up=${hy2_up} / down=${hy2_dn} Mbps"
+    elif [[ -z "${SB_BATCH:-}" ]]; then
         local _u _d
         _u=$(clean_input "$(safe_read "上行 Mbps (仅速率提示, 不是限速)" "$hy2_up")")
         _d=$(clean_input "$(safe_read "下行 Mbps" "$hy2_dn")")
@@ -396,6 +446,29 @@ list_configs() {
     done
 }
 
+# 非交互删除 (kctl.sh server node remove --name 走这条)。
+# 清理逻辑全部在 lib.sh 的 sb_delete_node_by_tag 里 —— 交互菜单与非交互共用
+# 同一份, 不复制第二遍(复制必然分叉, 少删一样东西就留下幽灵节点)。
+# 返回: 0 已删 / 4 tag 不存在 (幂等, 第二次删 = 4)。
+delete_by_tag() {
+    local tag="${1:-}" hop="" f
+    # 端口跳跃的 DNAT 规则必须在产物被删**之前**撤销 —— hop 范围只记在 sb_meta 里。
+    # (tag 可能带形态后缀, 所以按前缀通配找那一份 meta; 否则交互路径永远撤销不掉规则)
+    for f in "$SB_OUT_DIR"/sb_meta-"$tag"*.json; do
+        [[ -f "$f" ]] || continue
+        hop=$(jq -r '.hop // empty' "$f" 2>/dev/null)
+        [[ -n "$hop" ]] && break
+    done
+    if [[ -n "$hop" && "$hop" =~ ^[0-9]+-[0-9]+$ ]]; then
+        local s="${hop%-*}" e="${hop#*-}" _p
+        _p=$(jq -r '.port // empty' "$f" 2>/dev/null)
+        iptables -t nat -D PREROUTING -p udp --dport "$s:$e" -j REDIRECT --to-ports "$_p" 2>/dev/null || true
+        iptables -t nat -D OUTPUT -p udp --dport "$s:$e" -j REDIRECT --to-ports "$_p" 2>/dev/null || true
+        echo "端口跳跃 DNAT 已撤销: $hop" >&2
+    fi
+    sb_delete_node_by_tag "${1:-}"
+}
+
 delete_config() {
     list_configs
     read -r -p "输入要删除的编号: " num
@@ -407,36 +480,7 @@ delete_config() {
     idx=$(printf "%02d" "$num")
     file="$SB_CONFIG_DIR/$PROTO-$idx.json"; tag="${PROTO}${idx}"
     [[ -f "$file" ]] || { print_error "编号不存在"; return 1; }
-    hop=$(jq -r '.hop // empty' "$SB_OUT_DIR/sb_meta-$tag.json" 2>/dev/null)
-    if [[ -n "$hop" && "$hop" =~ ^[0-9]+-[0-9]+$ ]]; then
-        local s="${hop%-*}" e="${hop#*-}"
-        iptables -t nat -D PREROUTING -p udp --dport "$s:$e" -j REDIRECT --to-ports "$(jq -r '.port' "$SB_OUT_DIR/sb_meta-$tag.json")" 2>/dev/null || true
-        iptables -t nat -D OUTPUT -p udp --dport "$s:$e" -j REDIRECT --to-ports "$(jq -r '.port' "$SB_OUT_DIR/sb_meta-$tag.json")" 2>/dev/null || true
-        echo "端口跳跃 DNAT 已撤销: $hop" >&2
-    fi
-    # 先取端口再删文件 —— 文件没了就再也证明不了这个端口属于本节点。
-    # 交给 close_node_port 按"归属已确认"的口径关闭, 它只认 .fw-ports 登记过的
-    # 端口, 且 sshd 在听的 / 系统常用端口一律不碰。
-    local fw_port; fw_port=$(jq -r '.inbounds[0].listen_port // empty' "$file" 2>/dev/null)
-    # 产物文件名带形态后缀(如 sb_client-trojan03-TLS.json), 而这里的 $tag
-    # 不带后缀, 所以按字面删的是 sb_client-trojan03.json —— 永远删不到,
-    # 于是已删节点的产物长期残留, 还会被 gen_full_profile 读进聚合配置,
-    # 分享链接一直下发连不上的假节点。改按前缀通配删。
-    # 两种后缀都要匹配: 形态后缀是 "-TLS"/"-REALITY"(sb_client-tuic02-TLS.json),
-    # 而 "tuic02.*" 只匹配点号开头的后缀, 匹配不到带形态后缀的那个文件。
-    rm -f "$file" "$SB_OUT_DIR/sb_share-$tag".* "$SB_OUT_DIR/sb_share-$tag"-* \
-          "$SB_OUT_DIR/sb_client-$tag".* "$SB_OUT_DIR/sb_client-$tag"-* \
-          "$SB_OUT_DIR/sb_meta-$tag".* "$SB_OUT_DIR/sb_meta-$tag"-* 2>/dev/null
-    # 重建聚合产物: 少了这一步, sb_client-all.json 里会一直留着
-    [[ -n "$fw_port" ]] && close_node_port "$fw_port" "$tag"
-    sb_check && sb_reload || print_warn "请手动确认服务状态"
-    # 重建聚合产物, 并同步 nginx ——
-    # 少了前者, sb_client-all.json 里会一直留着已删节点的 outbound, 分享链接
-    # 下发连不上的假节点; 少了后者, 站点配置里留着指向已删端口的 location,
-    # Cloudflare 回源直接 502。
-    declare -F sb_regen_aggregate >/dev/null 2>&1 && sb_regen_aggregate
-    declare -F sb_resync_cdn >/dev/null 2>&1 && sb_resync_cdn
-    print_ok "已删除 $tag"
+    delete_by_tag "$tag"
 }
 
 # ---- CLI / 菜单 ----
@@ -445,6 +489,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
         add)   add_config ;;
         list)  list_configs ;;
         del)   delete_config ;;
+        rmtag) delete_by_tag "${2:-}" ;;
         check) sb_check ;;
         *)
             while true; do

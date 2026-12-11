@@ -627,6 +627,11 @@ sb_server_name() {
 # 全部协议模块 (含 Snell) 都会走 ask_server_addr, 挂在这里等于一次接入全覆盖。
 # 批量模式下不打扰 (用默认的 旗帜+hostname), 用户要改就设 SB_SERVER_NAME。
 sb_ask_server_name_hook() {
+    # 非交互给了前缀就必须**真的采用** —— SB_NO_NAME_PROMPT=1 只是"别提问",
+    # 不是"忽略调用方给的 SB_ARG_SERVER_NAME"。之前这里先 return, 于是
+    # kctl create --prefix / --params server_name 被静默丢弃: 回执里写着
+    # server_name=r2sb-vless, 分享链接的节点名却是裸 tag (典型的假成功)。
+    if [[ -n "${SB_ARG_SERVER_NAME:-}" ]]; then sb_ask_server_name; return 0; fi
     [[ -n "${SB_NO_NAME_PROMPT:-}" ]] && return 0
     sb_ask_server_name
 }
@@ -2756,7 +2761,82 @@ backup_config() { # backup_config config|kernel|all
       # Cloudflare 回源会一直 502。
       declare -F sb_cdn_cleanup_stale >/dev/null 2>&1 && sb_cdn_cleanup_stale
   }
-  
+
+  # 按 tag 删节点 —— 交互菜单与 kctl.sh `server node remove --name` 的**唯一**清理实现。
+  #
+  # 为什么要有它: 各模块原来的 delete_config 只会"问编号 → 自己拼路径 → 删",
+  # 非交互调用方(面板/CLI)没有编号可给; 而 **tag 才是唯一稳定的标识**
+  # (客户端产物 sb_client-<tag>.json、分享链接、.fw-ports 登记都用 tag)。
+  #
+  # 回收面与各模块 delete_config 原来做的事逐项一致, 一项都不能少:
+  #   配置片段 / sb_share-* / sb_client-* / sb_meta-* 前缀通配 /
+  #   close_node_port 关端口 / sb_check && sb_reload /
+  #   sb_regen_aggregate / sb_resync_cdn
+  # (少任何一项都会留下"已删但还在被下发/还占着端口"的幽灵节点。)
+  #
+  # 返回: 0 = 已删; 4 = tag 不存在(幂等: 第二次删就是 4, 不是 0)。
+  sb_delete_node_by_tag() {
+      local tag="${1:-}" f file="" stem="" fw_port
+      [[ -n "$tag" ]] || return 4
+      # 1) 按 inbound tag 精确匹配 —— kctl/面板拿到的就是这个 (可能带形态后缀, 如 trojan03-TLS)
+      for f in "$SB_CONFIG_DIR"/*.json; do
+          [[ -f "$f" ]] || continue
+          [[ "$(jq -r '.inbounds[0].tag // empty' "$f" 2>/dev/null)" == "$tag" ]] && { file="$f"; break; }
+      done
+      # 2) 兼容交互菜单的 "<proto><NN>" 形态(文件名去 .json 与连字符):
+      #    菜单里显示/输入的是编号形态, 而 inbound tag 可能带 -TLS/-REALITY 后缀。
+      if [[ -z "$file" ]]; then
+          local want; want=$(printf '%s' "$tag" | tr -d '-')
+          for f in "$SB_CONFIG_DIR"/*.json; do
+              [[ -f "$f" ]] || continue
+              [[ "$(basename "$f" .json | tr -d '-')" == "$want" ]] && { file="$f"; break; }
+          done
+      fi
+      [[ -n "$file" ]] || return 4
+      stem=$(basename "$file" .json)                    # 例: trojan-01
+      # 先取端口再删文件 —— 文件没了就再也证明不了这个端口属于本节点。
+      fw_port=$(jq -r '.inbounds[0].listen_port // empty' "$file" 2>/dev/null)
+      # 产物的三种形态都要删:
+      #   sb_client-<tag>.json        (tag 自带形态后缀时)
+      #   sb_client-<tag>-<形态>.json (tag 是编号形态时)
+      #   sb_client-<stem>.*          (文件名形态)
+      rm -f "$file" \
+            "$SB_OUT_DIR/sb_share-$tag".*  "$SB_OUT_DIR/sb_share-$tag"-* \
+            "$SB_OUT_DIR/sb_client-$tag".* "$SB_OUT_DIR/sb_client-$tag"-* \
+            "$SB_OUT_DIR/sb_meta-$tag".*   "$SB_OUT_DIR/sb_meta-$tag"-* \
+            "$SB_OUT_DIR/sb_share-$stem".*  "$SB_OUT_DIR/sb_share-$stem"-* \
+            "$SB_OUT_DIR/sb_client-$stem".* "$SB_OUT_DIR/sb_client-$stem"-* \
+            "$SB_OUT_DIR/sb_meta-$stem".*   "$SB_OUT_DIR/sb_meta-$stem"-* 2>/dev/null
+      # 分享链接总表(out/sb_links-all.txt)里属于该节点的那一行也要删。
+      # 各协议的 add_config 都是 `echo "$link" >> sb_links-all.txt`, 而删除端
+      # 从来只管 sb_share-*/sb_client-*/sb_meta-* —— 于是删掉的节点会**永远**
+      # 留在链接总表里, 订阅/一键分享照着它下发, 客户端导入一堆连不上的节点。
+      # 匹配口径: 链接 fragment(#<显示名>) 等于 tag, 或以 " tag" 结尾
+      # (显示名形如 "r2sb-vless vless02-TLS")。
+      local linksf="$SB_OUT_DIR/sb_links-all.txt"
+      if [[ -f "$linksf" ]]; then
+          awk -v t="$tag" -v l="${#tag}" '
+              {
+                  frag = $0
+                  sub(/^[^#]*#/, "", frag)
+                  if (frag == t) next
+                  n = length(frag); p = n - l
+                  # 显示名形如 "r2sb-vless vless02-TLS": tag 前面是一个空格
+                  if (p >= 1 && substr(frag, p + 1) == t && substr(frag, p, 1) == " ") next
+                  print
+              }' "$linksf" > "$linksf.r2tmp" 2>/dev/null && mv -f "$linksf.r2tmp" "$linksf"
+          rm -f "$linksf.r2tmp"
+      fi
+      # close_node_port 只认 .fw-ports 登记过的端口, 且 sshd 在听的 / 系统常用端口不碰。
+      [[ -n "$fw_port" ]] && close_node_port "$fw_port" "$tag"
+      sb_check && sb_reload || print_warn "请手动确认服务状态"
+      # 重建聚合产物, 并同步 nginx —— 少了前者 sb_client-all.json 里会一直留着
+      # 已删节点的 outbound; 少了后者站点配置里留着指向已删端口的 location(502)。
+      declare -F sb_regen_aggregate >/dev/null 2>&1 && sb_regen_aggregate
+      declare -F sb_resync_cdn >/dev/null 2>&1 && sb_resync_cdn
+      print_ok "已删除 $tag"
+      return 0
+  }
 
   sb_cdn_autosetup() {
       local d; d="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
