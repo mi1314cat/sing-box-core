@@ -450,6 +450,45 @@ raise SystemExit(1)
 PY
 }
 
+# 从 state 里挑出"现在还活着、而且确实是本脚本建的那一个"。
+# 为什么不是 `head -1`：state_add 是**追加**语义（同一个 state 可以记着 COUNT 个
+# 节点，也可能攒着以前几轮的记录），head -1 拿的是最老那条 —— 那条早被删了就
+# 永远 node_exists=false，于是每次跑都"新建"，幂等直接失效（⑰ 就是这么红的）。
+# 这里一次过读 state + 现况，取**最后一条**既活着、落盘文件又对得上的记录。
+state_pick() { # → 命中的那一行 JSON（没有则输出空行）
+    python3 - "$W/state.ndjson" "$W/live.ndjson" <<'PY'
+import json, os, sys
+statef, livef = sys.argv[1], sys.argv[2]
+try:
+    live = [json.loads(l) for l in open(livef, encoding="utf-8") if l.strip()]
+except OSError:
+    live = []
+cur_by_id = {r.get("id"): r for r in live}
+pick = ""
+try:
+    lines = [l for l in open(statef, encoding="utf-8") if l.strip()]
+except OSError:
+    lines = []
+for line in lines:
+    try:
+        n = json.loads(line)
+    except Exception:
+        continue
+    tag = n.get("tag") or ""
+    cur = cur_by_id.get(tag)
+    if not cur:
+        continue
+    stored = (n.get("config") or "").strip()
+    if stored == "-":                       # 老 state（回执没给 config）: 按 tag 认
+        pick = line.strip(); continue
+    if not stored:                          # state 坏了: 不认
+        continue
+    if os.path.basename(stored) == os.path.basename(cur.get("file") or ""):
+        pick = line.strip()
+print(pick)
+PY
+}
+
 # ------------------------------------------------------------------ 回执节点行
 node_line() { # 由 N_* 环境变量驱动
     python3 - <<'PY' >> "$W/nodes.ndjson"
@@ -1155,10 +1194,14 @@ FAIL_RC=0; FAIL_NODE=0; FAIL_CODE=""; FAIL_MSG=""
 for (( i = 1; i <= COUNT; i++ )); do
     reused=0; tag=""; port=""; cfg=""; tr=""; sec=""; enc=0
     # 1) 本脚本上次建的（state 里有、现存活）→ reuse（不换凭据）
-    if [[ "$ON_EXIST" != "recreate" ]] && [[ -s "$W/state.ndjson" ]]; then
-        sline=$(head -1 "$W/state.ndjson")
+    # COUNT>1 时只让第 1 个复用；其余必须真建，否则回执会拿同一个 tag 冒充多个节点。
+    if [[ "$ON_EXIST" != "recreate" ]] && (( i == 1 )) && [[ -s "$W/state.ndjson" ]]; then
+        sline=$(state_pick)
+        if [[ -z "$sline" ]]; then
+            logwarn "state 里有记录，但没有一条仍指向本脚本建的节点（tag 被别的节点复用、或节点已删），按新建处理"
+        fi
         stag=$(printf '%s' "$sline" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("tag") or "")' 2>/dev/null)
-        if [[ -n "$stag" ]] && node_exists "$stag"; then
+        if [[ -n "$stag" ]]; then
             reused=1; tag="$stag"
             port=$(printf '%s' "$sline" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("port") or "")' 2>/dev/null)
             cfg=$(printf '%s' "$sline" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("config") or "")' 2>/dev/null)
@@ -1199,7 +1242,8 @@ PY
     fi
     # 3) recreate：删前先备份片段（可回滚）
     if [[ "$ON_EXIST" == "recreate" ]] && [[ -s "$W/state.ndjson" ]]; then
-        sline=$(head -1 "$W/state.ndjson")
+        # 认错了就是**删别人的节点**：只有"state 记的落盘文件与现况一致"才允许删
+        sline=$(state_pick)
         stag=$(printf '%s' "$sline" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("tag") or "")' 2>/dev/null)
         if [[ -n "$stag" ]] && node_exists "$stag"; then
             bdir="$ROOT/backup/preset-recreate-$(date -u +%Y%m%dT%H%M%SZ)"

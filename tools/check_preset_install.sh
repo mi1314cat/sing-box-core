@@ -107,7 +107,7 @@ track_new() { # <before-snapshot>：只把"这一次调用"之后新出现的节
 cleanup() {
     reap_own_nodes
     # 测试自己造的 state 与 nginx 沙箱
-    rm -f "$ROOT/presets/.state"/chk* 2>/dev/null || true
+    rm -f "$ROOT/presets/.state"/chk* "$ROOT/presets/.state"/sbgate-* 2>/dev/null || true
     [[ -d "$TMP/nginx" ]] && rm -rf "$TMP/nginx"
     if (( KEEP )); then echo "沙箱保留: $TMP" >&2; else rm -rf "$TMP"; fi
 }
@@ -282,6 +282,56 @@ fi
 # 清理，后面用例要干净的端口状态
 bash "$KCTL" server node remove --name "$tag1" --json >/dev/null 2>&1 && ok "清理 $tag1" || bad "清理 $tag1 失败"
 CREATED=()
+
+# ---------------------------------------------------------------- ⑥附 state 认亲
+# 内核的节点 tag 是 <协议><序号>-<标签>，序号会被复用。旧实现只用 tag 认亲，
+# 于是"别人/上一轮建的同序号节点"会被当成本脚本的节点复用了（回执 reused:true
+# 但凭据对不上）；recreate 分支更糟，会直接删别人的节点。
+# 这里造一个"tag 还在、但落盘文件对不上"的 state，断言：不复用 + 有 warning + 不误删。
+echo "== ⑥附 state 认亲：tag 同但落盘文件不同 → 不复用（也不删别人的） =="
+VICTIM=$(kctl_j server nodes 2>/dev/null | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    raise SystemExit(0)
+for n in (d.get("data") or {}).get("nodes") or []:
+    if n.get("protocol") == "shadowsocks":
+        print("%s\t%s" % (n.get("id"), n.get("port")))
+        break
+')
+if [[ -z "$VICTIM" ]]; then
+    skip "机器上没有 shadowsocks 节点可以当诱饵，跳过 ⑥附"
+else
+    IFS=$'\t' read -r V_TAG V_PORT <<< "$VICTIM"
+    mkdir -p "$ROOT/presets/.state"
+    python3 - "$ROOT/presets/.state/chkown-ss-web-loopback.json" "$V_TAG" "$V_PORT" <<'PY'
+import json, sys
+path, tag, port = sys.argv[1], sys.argv[2], sys.argv[3]
+json.dump({"nodes": [{"tag": tag, "port": int(port), "transport": "", "security": "",
+                      "enc": 0, "config": "/nonexistent/shadowsocks-99.json"}]},
+          open(path, "w", encoding="utf-8"), ensure_ascii=False)
+PY
+    : > "$TMP/b6b.tags"; tag_snapshot "$TMP/b6b.tags"
+    rc=0
+    bash "$IPS" --preset ss-web --tag-prefix chkown --json >"$TMP/p6b.json" 2>"$TMP/p6b.err" || rc=$?
+    track_new "$TMP/b6b.tags"
+    got_tag=$(jget "$TMP/p6b.json" data.nodes.0.tag)
+    got_reused=$(jget "$TMP/p6b.json" data.nodes.0.reused)
+    if (( rc == 0 )) && [[ "$got_reused" == "false" && -n "$got_tag" && "$got_tag" != "$V_TAG" ]] \
+        && grep -qE "没有一条仍指向本脚本建的节点|现在指向另一个节点" "$TMP/p6b.err"; then
+        ok "tag 相同但落盘文件对不上 → 不复用（新建 $got_tag，带 warning），没冒用别人的节点"
+    else
+        bad "state 认亲失败 (rc=$rc reused=$got_reused tag=$got_tag victim=$V_TAG): $(head -2 "$TMP/p6b.err")"
+    fi
+    if kctl_j server nodes 2>/dev/null | grep -q "\"$V_TAG\""; then
+        ok "诱饵节点 $V_TAG 还在（没被误删）"
+    else
+        bad "诱饵节点 $V_TAG 被误删了"
+    fi
+    reap_own_nodes
+    rm -f "$ROOT/presets/.state"/chkown-*
+fi
 
 # ---------------------------------------------------------------- ⑦ 失败路径
 echo "== ⑦ 失败路径: 端口被占用 → 退 4 且 ok:false =="
@@ -632,7 +682,8 @@ else
     expect=$(prof_entries "$(prof_var "$PROF_CONF" PROFILE_RECOMMENDED)" | wc -l | tr -d ' ')
     rc=0
     env ${PROF_CRT_ENV[@]+"${PROF_CRT_ENV[@]}"} bash "$IPS" --profile recommended \
-        ${PROF_DOM_ARGS[@]+"${PROF_DOM_ARGS[@]}"} --json >"$TMP/p16.json" 2>"$TMP/p16.err" || rc=$?
+        ${PROF_DOM_ARGS[@]+"${PROF_DOM_ARGS[@]}"} --tag-prefix sbgate --json \
+        >"$TMP/p16.json" 2>"$TMP/p16.err" || rc=$?
     kctl_j server nodes >"$TMP/live16.json" 2>/dev/null || true
     why=$(python3 - "$TMP/p16.json" "$TMP/live16.json" "$ROOT" "$expect" <<'PY' 2>&1
 import json, os, sys
@@ -684,8 +735,16 @@ for n in nodes:
         print("%s 读不到配置 %s" % (tag, cfg)); raise SystemExit(1)
     if listen not in ("127.0.0.1", "0.0.0.0"):
         print("%s 的 listen=%r 不是 loopback/public" % (tag, listen)); raise SystemExit(1)
-    if listen != "127.0.0.1":
-        print("%s 期望 tier=loopback 只听 127.0.0.1，实际 %s" % (tag, listen)); raise SystemExit(1)
+    # tier=loopback 的期望值要按"这个档能不能挂 CDN"分开看：
+    #   能挂 CDN 的档（ws/grpc/http + 真证书）预置里带 access_mode=cdn，
+    #   内核按 CDN 直连回源给它 0.0.0.0 —— 这是对的，不是监听错；
+    #   其余档（REALITY/UDP/自签）必须只听 127.0.0.1。
+    httpish = (n.get("transport") or "") in ("ws", "grpc", "http", "httpupgrade")
+    cdn_ok = httpish and (n.get("security") or "") == "tls"
+    if listen != "127.0.0.1" and not cdn_ok:
+        print("%s 期望 tier=loopback 只听 127.0.0.1，实际 %s（transport=%s security=%s）" %
+              (tag, listen, n.get("transport"), n.get("security")))
+        raise SystemExit(1)
 raise SystemExit(0)
 PY
 ) && prc=0 || prc=$?
@@ -715,7 +774,8 @@ else
     N_before=$(node_count)
     rc=0
     env ${PROF_CRT_ENV[@]+"${PROF_CRT_ENV[@]}"} bash "$IPS" --profile recommended \
-        ${PROF_DOM_ARGS[@]+"${PROF_DOM_ARGS[@]}"} --json >"$TMP/p17.json" 2>"$TMP/p17.err" || rc=$?
+        ${PROF_DOM_ARGS[@]+"${PROF_DOM_ARGS[@]}"} --tag-prefix sbgate --json \
+        >"$TMP/p17.json" 2>"$TMP/p17.err" || rc=$?
     N_after=$(node_count)
     while IFS= read -r t; do [[ -n "$t" ]] && CREATED+=("$t"); done < <(python3 -c '
 import json, sys
