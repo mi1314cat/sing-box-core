@@ -1947,6 +1947,13 @@ sb_preset_apply() {
     [[ "$flow" == "无" ]] && flow=""
     [[ "$cert" == "无" ]] && cert=""
     [[ "$mux"  == "无" ]] && mux=""
+    # flow 列只有 vless 有意义（xtls-rprx-vision）。anytls 那一行写的是 "pad"
+    # —— 那是 padding 标记（由 extra 列处理），不是流控值。不是真 flow 就不要
+    # 塞进 SB_PRESET_FLOW, 否则这个变量会出现调用方无法解释的值。
+    case "$flow" in
+        ""|xtls-rprx-vision) ;;
+        *) flow="" ;;
+    esac
     # 裸 TCP 留成显式的 "tcp" 而不是清空 —— 清空后与"用户没选预设"
     # 无法区分, 于是传输菜单回落到默认 ws, 预置①的抗 DPI 定位就没了。
     SB_PRESET_TR="$tr"; SB_PRESET_MUX="$mux"; SB_PRESET_FLOW="$flow"; SB_PRESET_CERT="$cert"
