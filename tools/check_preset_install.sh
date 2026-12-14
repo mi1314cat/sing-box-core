@@ -87,7 +87,7 @@ for n in (d.get("data") or {}).get("nodes") or []:
 cleanup() {
     reap_extra_nodes
     # 测试自己造的 state 与 nginx 沙箱
-    rm -f "$ROOT/presets/.state"/chk-* 2>/dev/null || true
+    rm -f "$ROOT/presets/.state"/chk* 2>/dev/null || true
     [[ -d "$TMP/nginx" ]] && rm -rf "$TMP/nginx"
     if (( KEEP )); then echo "沙箱保留: $TMP" >&2; else rm -rf "$TMP"; fi
 }
