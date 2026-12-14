@@ -16,6 +16,8 @@ bash kctl.sh <命令> --json      # 单行 JSON 信封：{ok,code,message,data,m
 - `python3 tools/check_node_create.py --root <安装根>`（schema→create→校验→remove 全回路）
 - `bash tools/check_share_links.sh`（分享链接产物）
 - `bash tools/check_server_stats.sh`（stats/clash_api 开关）
+- `bash tools/check_preset_cli.sh [--root DIR] [--no-kernel]`（preset 非交互生效回归：内核解析器 ↔ schema.presets 逐条对照 + 真机 create 回路）
+- `bash tools/check_preset_install.sh --root DIR [--cert-dir DIR]`（install-preset.sh 契约 §8/§9.4 自测；⑩⑪ 需要可信证书目录，没有则 SKIP）
 - `python3 tools/gen_version.sh`（版本号）
 
 真机验证在**测试服务器**上做（`ssh <测试机>`），不要在开发工作站跑批量/长时间测试。
