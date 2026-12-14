@@ -15,6 +15,13 @@
 #   ⑪ nginx -t 失败：站点文件逐字节恢复、备份在、**绝不 reload**
 #   ⑫ --cdn argo 不起任何进程（pgrep cloudflared 前后一致），applied=false 且给 upstream
 #
+# §10.5 的 5 条（--profile 一整套）:
+#   ⑬ --profile 与 --preset 同时给 → 退 2（且一个节点都不许建）
+#   ⑭ --list-profiles 列出 minimal/recommended/full 及各自组合（与 presets/profiles.conf 对账）
+#   ⑮ --profile recommended --dry-run：节点数 == profiles.conf 里的条数（内部档不在其中）
+#   ⑯ 真装 recommended：逐节点核对 tag/协议/端口/监听地址；失败节点进 skipped/err，不许报成功
+#   ⑰ 幂等：同一 profile 连跑两次，第二次全部 reused=true 且节点数不变
+#
 # ⑨~⑪ 用 **stub docker + 一次性 conf.d** 在沙箱里跑（不碰宿主/线上 nginx）；
 # ⑩⑪ 需要一个"真实签发"的证书让节点被判成 CDN 节点，用 --cert-dir 指证书目录
 # （找不到就 SKIP 这两条）。
@@ -59,33 +66,46 @@ BASELINE_NODES=0
 CREATED=()
 BASE_TAGS="$TMP/base_tags.txt"
 
-# 失败信封里可能没有 data.nodes（例如 nginx 落地失败），所以清理不能只靠
-# 记录 tag —— 直接对"基线之后的节点"做差集，保证测试结束机器回到基线。
-reap_extra_nodes() {
+# 只删**本脚本自己建的** tag。
+# 早先这里按"基线之后多出来的节点"批量 reap —— 同一台机器上并行跑别人的
+# 测试时会把人家的节点删掉（2026-12-14 真踩过）。现在改成两种**有界**来源：
+#   ① CREATED[]（回执里读到的 tag）
+#   ② 每次调用前后 `server nodes` 的差集（只覆盖"这一次调用"的窗口，不会把
+#      几分钟后别人的节点算进来）—— ⑪ 那种失败回执里没有 tag 的用例靠它。
+reap_own_nodes() {
+    local -a uniq=()
     local t
-    for t in ${CREATED[@]+"${CREATED[@]}"}; do
-        bash "$KCTL" server node remove --name "$t" --json >/dev/null 2>&1 || true
-    done
+    for t in ${CREATED[@]+"${CREATED[@]}"}; do uniq+=("$t"); done
     CREATED=()
-    [[ -s "$BASE_TAGS" ]] || return 0
-    kctl_j server nodes 2>/dev/null | python3 -c '
-import json, sys
-base = set(open(sys.argv[1], encoding="utf-8").read().split())
-try:
-    d = json.load(sys.stdin)
-except Exception:
-    raise SystemExit(0)
-for n in (d.get("data") or {}).get("nodes") or []:
-    if (n.get("id") or "") not in base:
-        print(n["id"])
-' "$BASE_TAGS" 2>/dev/null | while IFS= read -r t; do
+    for t in ${uniq[@]+"${uniq[@]}"}; do
         [[ -n "$t" ]] || continue
         bash "$KCTL" server node remove --name "$t" --json >/dev/null 2>&1 || true
     done
 }
 
+tag_snapshot() { # <out-file>：当前节点 id，排序
+    kctl_j server nodes 2>/dev/null | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    raise SystemExit(0)
+for n in sorted((d.get("data") or {}).get("nodes") or [], key=lambda x: x.get("id") or ""):
+    print(n.get("id") or "")
+' > "$1" 2>/dev/null || : > "$1"
+}
+
+track_new() { # <before-snapshot>：只把"这一次调用"之后新出现的节点记进 CREATED
+    local before="$1" after="$TMP/after.tags" t
+    tag_snapshot "$after"
+    while IFS= read -r t; do
+        [[ -n "$t" ]] || continue
+        CREATED+=("$t")
+    done < <(comm -13 <(sort -u "$before" 2>/dev/null) <(sort -u "$after" 2>/dev/null) | sed '/^$/d')
+}
+
 cleanup() {
-    reap_extra_nodes
+    reap_own_nodes
     # 测试自己造的 state 与 nginx 沙箱
     rm -f "$ROOT/presets/.state"/chk* 2>/dev/null || true
     [[ -d "$TMP/nginx" ]] && rm -rf "$TMP/nginx"
@@ -417,8 +437,8 @@ else
     else
         bad "--cdn-remove 没恢复干净 (rc=$rc before=$before after=$after): $(head -2 "$TMP/rm10.err")"
     fi
-    [[ -n "$tag10" ]] && bash "$KCTL" server node remove --name "$tag10" --json >/dev/null 2>&1
-    CREATED=()
+    # 只删本用例自己建的（含差集兜住的），不碰别人
+    reap_own_nodes
 
     # ------------------------------------------------------------ ⑪ nginx -t 失败
     echo "== ⑪ nginx -t 失败: 逐字节回滚 + 有备份 + 绝不 reload =="
@@ -427,6 +447,7 @@ else
     site_conf "$SITE2" "$REAL_DOM" "$REAL_CRT"
     before2=$(sha256sum "$SITE2" | cut -d' ' -f1)
     : > "$TMP/stub11.log"
+    : > "$TMP/b11.tags"; tag_snapshot "$TMP/b11.tags"
     rc=0
     PATH="$TMP/stub:$PATH" STUB_DOCKER_NGINX=1 STUB_DOCKER_CONFD="$ND2" STUB_RUNNING=true \
         STUB_NGINX_T_FAIL=1 STUB_LOG="$TMP/stub11.log" \
@@ -435,6 +456,8 @@ else
         >"$TMP/ng11.json" 2>"$TMP/ng11.err" || rc=$?
     tag11=$(jget "$TMP/ng11.json" data.nodes.0.tag)
     [[ -n "$tag11" ]] && CREATED+=("$tag11")   # 节点在 nginx 之前就建好了，要清
+    # 失败信封里可能没有 data.nodes：用"这一次调用前后"的差集兜住这个节点
+    track_new "$TMP/b11.tags"
     after2=$(sha256sum "$SITE2" | cut -d' ' -f1)
     if (( rc == 6 )) && [[ "$before2" == "$after2" ]] \
         && [[ -f "$SITE2.sbpanel-bak" ]] \
@@ -443,8 +466,8 @@ else
     else
         bad "nginx -t 失败路径不对 (rc=$rc same=$([[ $before2 == $after2 ]] && echo yes || echo no) reload=$(grep -c 'nginx -s reload' "$TMP/stub11.log"))"
     fi
-    [[ -n "$tag11" ]] && bash "$KCTL" server node remove --name "$tag11" --json >/dev/null 2>&1
-    CREATED=()
+    # 只删本用例自己建的（含差集兜住的），不碰别人
+    reap_own_nodes
 fi
 
 # ---------------------------------------------------------------- ⑫ argo
@@ -476,13 +499,264 @@ else
     else
         bad "argo 回执/进程不对 (rc=$rc up=$up cf=$cf_before→$cf_after): $(head -2 "$TMP/argo.err")"
     fi
-    [[ -n "$tagA" ]] && bash "$KCTL" server node remove --name "$tagA" --json >/dev/null 2>&1
-    CREATED=()
+    # 只删本用例自己建的（含差集兜住的），不碰别人
+    reap_own_nodes
+fi
+
+# ---------------------------------------------------------------- §10.5 --profile
+PROF_CONF="$ROOT/presets/profiles.conf"
+
+prof_var() { # <file> <KEY> → 值（去掉引号；与 install-preset.sh 的只读解析同一语义）
+    sed -n "s/^[[:space:]]*$2=\"\{0,1\}\([^\"]*\)\"\{0,1\}[[:space:]]*$/\1/p" "$1" | head -1
+}
+prof_entries() { # <"a, b ,c"> → 每行一个
+    printf '%s' "$1" | tr ',' '\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | grep -v '^$'
+}
+
+echo "== ⑬ --profile 与 --preset 同时给 → 退 2（且一个节点都不建） =="
+sig_before=$(config_sig); svc_before=$(service_stamp); N_before=$(node_count)
+rc=$(run_ips "$TMP/p13.json" --profile recommended --preset tcp-vision)
+sig_after=$(config_sig); svc_after=$(service_stamp); N_after=$(node_count)
+okv=$(jget "$TMP/p13.json" ok); code=$(jget "$TMP/p13.json" code)
+if (( rc == 2 )) && [[ "$okv" == "false" && "$code" == "INVALID_ARGUMENT" \
+                      && "$sig_before" == "$sig_after" && "$svc_before" == "$svc_after" \
+                      && "$N_before" == "$N_after" ]]; then
+    ok "--profile + --preset → rc=2 / INVALID_ARGUMENT，config 与节点数都没变"
+else
+    bad "互斥没生效 (rc=$rc ok=$okv code=$code N=$N_before→$N_after): $(head -1 "$TMP/err.log")"
+fi
+
+echo "== ⑭ --list-profiles：三档 + 各自组合（与 presets/profiles.conf 对账） =="
+if [[ ! -f "$PROF_CONF" ]]; then
+    bad "找不到 $PROF_CONF"
+else
+    rc=0; bash "$IPS" --list-profiles >"$TMP/lp.txt" 2>&1 || rc=$?
+    rcj=0; bash "$IPS" --list-profiles --json >"$TMP/lp.json" 2>"$TMP/lp.err" || rcj=$?
+    why=$(python3 - "$TMP/lp.json" "$PROF_CONF" <<'PY' 2>&1
+import json, re, sys
+lpf, conf = sys.argv[1], sys.argv[2]
+try:
+    d = json.load(open(lpf, encoding="utf-8"))
+except Exception as e:
+    print("--list-profiles --json 不是合法 JSON: %s" % e); raise SystemExit(1)
+if not d.get("ok"):
+    print("ok != true"); raise SystemExit(1)
+data = d.get("data") or {}
+rows = {r.get("name"): r for r in data.get("profiles") or []}
+raw = open(conf, encoding="utf-8").read()
+def var(key):
+    m = re.search(r"^%s=\"?([^\"]*)\"?\s*$" % key, raw, re.M)
+    return [x.strip() for x in (m.group(1).split(",") if m else []) if x.strip()]
+for key, name in (("PROFILE_MINIMAL", "minimal"), ("PROFILE_RECOMMENDED", "recommended"), ("PROFILE_FULL", "full")):
+    want = var(key)
+    got = (rows.get(name) or {})
+    if got.get("count") != len(want):
+        print("%s: count=%s 与 profiles.conf %d 条不符" % (name, got.get("count"), len(want))); raise SystemExit(1)
+    if got.get("presets") != want:
+        print("%s: 组合与 profiles.conf 不一致 %s != %s" % (name, got.get("presets"), want)); raise SystemExit(1)
+    if not want:
+        print("%s: 组合为空" % name); raise SystemExit(1)
+internal = data.get("internal") or {}
+if internal.get("count"):
+    print("internal 不该有内容: %s" % internal); raise SystemExit(1)
+if not data.get("terminal_only"):
+    print("缺 terminal_only（vmess/naive/shadowtls/snell 仅终端可用的标注）"); raise SystemExit(1)
+raise SystemExit(0)
+PY
+) && prc=0 || prc=$?
+    txt_miss=""
+    for n in minimal recommended full; do grep -qE "^$n[[:space:]]" "$TMP/lp.txt" || txt_miss+=" $n"; done
+    while IFS= read -r spec; do
+        [[ -n "$spec" ]] || continue
+        grep -qF -- "$spec" "$TMP/lp.txt" || txt_miss+=" $spec"
+    done < <(prof_entries "$(prof_var "$PROF_CONF" PROFILE_RECOMMENDED)")
+    if (( rc == 0 && rcj == 0 && prc == 0 )) && [[ -z "$txt_miss" ]]; then
+        ok "--list-profiles 三档齐全，组合与 profiles.conf 逐条一致（human+json 两种输出都验了）"
+    else
+        bad "list-profiles 不对 (rc=$rc/$rcj, 缺:${txt_miss:-无}): ${why:-}"
+    fi
+fi
+
+echo "== ⑮ --profile recommended --dry-run：节点数 == profiles.conf 条数 =="
+if [[ ! -f "$PROF_CONF" ]]; then
+    bad "找不到 $PROF_CONF"
+else
+    expect=$(prof_entries "$(prof_var "$PROF_CONF" PROFILE_RECOMMENDED)" | wc -l | tr -d ' ')
+    internal_specs=$(prof_entries "$(prof_var "$PROF_CONF" PROFILE_INTERNAL)")
+    sig_before=$(config_sig); svc_before=$(service_stamp); N_before=$(node_count)
+    rc=$(run_ips "$TMP/p15.json" --profile recommended --dry-run)
+    sig_after=$(config_sig); svc_after=$(service_stamp); N_after=$(node_count)
+    why=$(python3 - "$TMP/p15.json" "$expect" "$internal_specs" <<'PY' 2>&1
+import json, sys
+f, expect, internal = sys.argv[1], int(sys.argv[2]), sys.argv[3].split()
+try:
+    d = json.load(open(f, encoding="utf-8"))
+except Exception as e:
+    print("回执不是合法 JSON: %s" % e); raise SystemExit(1)
+data = d.get("data") or {}
+if data.get("profile") != "recommended":
+    print("data.profile != recommended: %s" % data.get("profile")); raise SystemExit(1)
+if data.get("preset") is not None:
+    print("data.preset 应为 null（一整套不是单档）: %s" % data.get("preset")); raise SystemExit(1)
+nodes = data.get("nodes") or []
+if len(nodes) != expect:
+    print("dry-run 节点数 %d != profiles.conf 条数 %d" % (len(nodes), expect)); raise SystemExit(1)
+if data.get("count") != expect:
+    print("data.count=%s != %d" % (data.get("count"), expect)); raise SystemExit(1)
+bad = [n.get("preset") for n in nodes if (n.get("preset") or "") in internal]
+if bad:
+    print("内部档混进来了: %s" % bad); raise SystemExit(1)
+raise SystemExit(0)
+PY
+) && prc=0 || prc=$?
+    if (( rc == 0 && prc == 0 )) && [[ "$sig_before" == "$sig_after" && "$svc_before" == "$svc_after" && "$N_before" == "$N_after" ]]; then
+        ok "dry-run 档数 $expect == profiles.conf 条数，内部档不在其中，config/节点数/service 全没动"
+    else
+        bad "profile dry-run 不对 (rc=$rc N=$N_before→$N_after sig=$([[ $sig_before == $sig_after ]] && echo same || echo changed) svc=$([[ $svc_before == $svc_after ]] && echo same || echo changed)): ${why:-}"
+    fi
+fi
+
+# ⑯⑰ 用 recommended 真装（有真证书就 4/4，没有就 2 装 2 skip）
+PROF_CRT_ENV=()
+if [[ -n "$REAL_CRT" ]]; then
+    PROF_CRT_ENV=(SB_ARG_CERT_FILE="$REAL_CRT" SB_ARG_KEY_FILE="$REAL_KEY")
+    PROF_DOM_ARGS=(--domain "$REAL_DOM")
+else
+    PROF_DOM_ARGS=()
+fi
+
+echo "== ⑯ 真装 --profile recommended：逐节点核对（tag/协议/端口/监听地址） =="
+if [[ ! -f "$PROF_CONF" ]]; then
+    bad "找不到 $PROF_CONF"
+else
+    expect=$(prof_entries "$(prof_var "$PROF_CONF" PROFILE_RECOMMENDED)" | wc -l | tr -d ' ')
+    rc=0
+    env ${PROF_CRT_ENV[@]+"${PROF_CRT_ENV[@]}"} bash "$IPS" --profile recommended \
+        ${PROF_DOM_ARGS[@]+"${PROF_DOM_ARGS[@]}"} --json >"$TMP/p16.json" 2>"$TMP/p16.err" || rc=$?
+    kctl_j server nodes >"$TMP/live16.json" 2>/dev/null || true
+    why=$(python3 - "$TMP/p16.json" "$TMP/live16.json" "$ROOT" "$expect" <<'PY' 2>&1
+import json, os, sys
+f, livef, root, expect = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+try:
+    d = json.load(open(f, encoding="utf-8"))
+except Exception as e:
+    print("回执不是合法 JSON: %s" % e); raise SystemExit(1)
+data = d.get("data") or {}
+if data.get("profile") != "recommended":
+    print("data.profile != recommended"); raise SystemExit(1)
+nodes = data.get("nodes") or []
+skipped = data.get("skipped") or []
+if len(nodes) + len(skipped) != expect:
+    print("ok+fail+skip = %d + %d != %d 档（有档被静默丢掉）" % (len(nodes), len(skipped), expect))
+    raise SystemExit(1)
+if data.get("ok_count") != sum(1 for n in nodes if n.get("ok")):
+    print("ok_count 与 nodes[] 不符"); raise SystemExit(1)
+if data.get("fail_count") != sum(1 for n in nodes if not n.get("ok")):
+    print("fail_count 与 nodes[] 不符"); raise SystemExit(1)
+if data.get("count") != len(nodes):
+    print("count 与 nodes[] 不符"); raise SystemExit(1)
+for s in skipped:
+    if not s.get("preset") or not s.get("reason"):
+        print("skipped 缺 preset/reason: %s" % s); raise SystemExit(1)
+try:
+    live = {n.get("id"): n for n in ((json.load(open(livef, encoding="utf-8")).get("data") or {}).get("nodes") or [])}
+except Exception:
+    live = {}
+for n in nodes:
+    if not n.get("ok"):
+        if not n.get("err"):
+            print("失败节点没有 err: %s" % n); raise SystemExit(1)
+        continue
+    tag, proto, port = n.get("tag"), n.get("proto"), n.get("port")
+    if not tag or not proto or not isinstance(port, int):
+        print("节点缺 tag/proto/port: %s" % n); raise SystemExit(1)
+    if tag not in live:
+        print("回执说建好了，但 server nodes 里没有 %s（假成功）" % tag); raise SystemExit(1)
+    if live[tag].get("protocol") != proto or int(live[tag].get("port") or 0) != port:
+        print("%s 的协议/端口与实况不符: 回执 %s/%s 实况 %s/%s" %
+              (tag, proto, port, live[tag].get("protocol"), live[tag].get("port")))
+        raise SystemExit(1)
+    cfg = os.path.join(root, "config", live[tag].get("file") or "")
+    try:
+        doc = json.load(open(cfg, encoding="utf-8"))
+        listen = (doc.get("inbounds") or [{}])[0].get("listen")
+    except Exception:
+        print("%s 读不到配置 %s" % (tag, cfg)); raise SystemExit(1)
+    if listen not in ("127.0.0.1", "0.0.0.0"):
+        print("%s 的 listen=%r 不是 loopback/public" % (tag, listen)); raise SystemExit(1)
+    if listen != "127.0.0.1":
+        print("%s 期望 tier=loopback 只听 127.0.0.1，实际 %s" % (tag, listen)); raise SystemExit(1)
+raise SystemExit(0)
+PY
+) && prc=0 || prc=$?
+    # 回执里的 tag 全部登记，收尾只删这些
+    while IFS= read -r t; do [[ -n "$t" ]] && CREATED+=("$t"); done < <(python3 -c '
+import json, sys
+try:
+    d = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception:
+    raise SystemExit(0)
+for n in (d.get("data") or {}).get("nodes") or []:
+    if n.get("tag"):
+        print(n["tag"])
+' "$TMP/p16.json" 2>/dev/null)
+    n16=$(node_count)
+    if (( rc == 0 && prc == 0 )); then
+        ok "逐节点核对通过（tag/协议/端口/监听地址都对；skip 带 reason；失败节点带 err）"
+    else
+        bad "真装 recommended 不对 (rc=$rc): ${why:-}: $(head -3 "$TMP/p16.err")"
+    fi
+fi
+
+echo "== ⑰ 幂等：同 profile 连跑两次，第二次全部 reused=true 且节点数不变 =="
+if [[ ! -f "$PROF_CONF" ]]; then
+    bad "找不到 $PROF_CONF"
+else
+    N_before=$(node_count)
+    rc=0
+    env ${PROF_CRT_ENV[@]+"${PROF_CRT_ENV[@]}"} bash "$IPS" --profile recommended \
+        ${PROF_DOM_ARGS[@]+"${PROF_DOM_ARGS[@]}"} --json >"$TMP/p17.json" 2>"$TMP/p17.err" || rc=$?
+    N_after=$(node_count)
+    while IFS= read -r t; do [[ -n "$t" ]] && CREATED+=("$t"); done < <(python3 -c '
+import json, sys
+try:
+    d = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception:
+    raise SystemExit(0)
+for n in (d.get("data") or {}).get("nodes") or []:
+    if n.get("tag"):
+        print(n["tag"])
+' "$TMP/p17.json" 2>/dev/null)
+    why=$(python3 - "$TMP/p17.json" <<'PY' 2>&1
+import json, sys
+try:
+    d = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception as e:
+    print("回执不是合法 JSON: %s" % e); raise SystemExit(1)
+data = d.get("data") or {}
+nodes = data.get("nodes") or []
+okn = [n for n in nodes if n.get("ok")]
+if not okn and not data.get("skipped"):
+    print("第二次既没建也没跳过"); raise SystemExit(1)
+fresh = [n.get("tag") for n in okn if not n.get("reused")]
+if fresh:
+    print("第二次仍有新节点（不幂等）: %s" % fresh); raise SystemExit(1)
+reused = sum(1 for n in okn if n.get("reused"))
+if okn and reused != len(okn):
+    print("reused 数不对: %d/%d" % (reused, len(okn))); raise SystemExit(1)
+raise SystemExit(0)
+PY
+) && prc=0 || prc=$?
+    if (( rc == 0 && prc == 0 && N_before == N_after )) && [[ "${n16:-0}" == "$N_after" ]]; then
+        ok "第二次跑完 reused 全 true，节点数不变（$N_before → $N_after）"
+    else
+        bad "profile 幂等失败 (rc=$rc N=$N_before→$N_after, ⑯后=$n16): ${why:-}"
+    fi
 fi
 
 # ---------------------------------------------------------------- 收尾对账
 echo
-reap_extra_nodes
+reap_own_nodes
 svc=$(systemctl is-active sing-box 2>/dev/null || echo "no-systemd")
 [[ "$svc" == "active" ]] && ok "sing-box.service 仍 active" || bad "sing-box.service=$svc"
 N_END=$(node_count)

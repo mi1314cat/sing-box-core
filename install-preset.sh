@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================
-# install-preset.sh —— 无交互「按预设装节点」（契约 CONTRACT-install-preset.md §1-§9）
+# install-preset.sh —— 无交互「按预设装节点」（契约 CONTRACT-install-preset.md §1-§10）
 #
 # 定位：**只做默认值 / 参数解析 / 编排 / 回执**。配置生成仍然只有一个真源:
 #   kctl.sh server node create  →  conf/<proto>.sh 的 add_config（内核 SB_ARG_* 参数层）
@@ -17,6 +17,13 @@
 #                     [--tag-prefix S] [--tier loopback|public] [--count N]
 #                     [--cdn off|argo|nginx] [--on-exist reuse|recreate]
 #                     [--cdn-remove DOMAIN] [--dry-run] [--json] [--force] [-h]
+#   install-preset.sh --profile minimal|recommended|full|<自定义> [同上非冲突项]
+#   install-preset.sh --list-profiles
+#
+# §10 `--profile` = 一次装一整套（契约 §10）。组合写在 presets/profiles.conf，
+# 本脚本只读不写（PCC 也只读）。实现方式是**逐档串行调用自己**（--preset 单档
+# 路径），所以"建节点的逻辑"仍然只有一份 —— profile 层不解析预置、不拼 JSON。
+# 与 --preset 互斥；同时给两者 → 退 2。
 #
 # 优先级（契约 §2）: 命令行 > -f FILE > presets/defaults.conf > 脚本内建默认。
 #
@@ -31,6 +38,7 @@ set -u
 set -o pipefail
 
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
+SELF_SCRIPT="$SELF_DIR/$(basename "${BASH_SOURCE[0]:-$0}")"   # profile 逐档串行时自己调自己
 ROOT="$SELF_DIR"
 KC="$ROOT/kctl.sh"
 PROJECT="sing-box"
@@ -55,6 +63,16 @@ CDN_MODE="$DEF_CDN"; ON_EXIST="$DEF_ON_EXIST"
 CDN_REMOVE=""
 DRY_RUN=0
 
+# ---- §10 --profile ----
+PROFILE=""                       # --profile 的名字（空 = 单档模式）
+LIST_PROFILES=0                  # --list-profiles
+INCLUDE_INTERNAL=0               # --include-internal
+PROFILES_FILE="$ROOT/presets/profiles.conf"
+PROFILES_KEYS="PROFILE_MINIMAL PROFILE_RECOMMENDED PROFILE_FULL PROFILE_INTERNAL PROFILE_TERMINAL_ONLY"
+PROFILE_MINIMAL=""; PROFILE_RECOMMENDED=""; PROFILE_FULL=""
+PROFILE_INTERNAL=""; PROFILE_TERMINAL_ONLY=""
+CLI_PRESET_EXPLICIT=0            # --preset 是否由命令行显式给出（与 --profile 互斥用）
+
 W="$(mktemp -d "${TMPDIR:-/tmp}/pcc-preset.XXXXXX")" || { echo "无法创建临时目录" >&2; exit 1; }
 trap 'rm -rf "$W"' EXIT
 : > "$W/nodes.ndjson"
@@ -72,16 +90,25 @@ install-preset.sh —— 无交互「按预设装节点」
                     [--tag-prefix S] [--tier loopback|public] [--count N]
                     [--cdn off|argo|nginx] [--on-exist reuse|recreate]
                     [--cdn-remove DOMAIN] [--dry-run] [--json] [--force] [-h]
+  install-preset.sh --profile minimal|recommended|full [--domain D] [--tier T]
+                    [--count N] [--cdn off|argo|nginx] [--on-exist M]
+                    [--include-internal] [--dry-run] [--json] [-f FILE]
+  install-preset.sh --list-profiles [--json]
 
 选项:
   -f FILE            额外默认值文件（覆盖 presets/defaults.conf）
   --preset NAME      预置 id（= kctl server node schema 的 presets[].id）
+  --profile NAME     一整套（minimal | recommended | full | 自定义；内容见
+                     presets/profiles.conf）。与 --preset 互斥（同时给退 2）；
+                     组合里的条目可写 `<proto>/<preset-id>`，也可只写 id。
+  --list-profiles    列出每档的组合与条数，然后退出（不建任何东西）
+  --include-internal 把 profiles.conf 的 INTERNAL 内部档也并进本次 --profile
   --proto P          协议 id（须与预置所属协议一致；留空自动反查）
-  --port N           监听端口（留空 = 内核自挑空闲端口）
+  --port N           监听端口（留空 = 内核自挑空闲端口；--profile 时不可用）
   --domain D         SNI / 证书域名（--cdn nginx 必填）
   --tag-prefix S     节点名前缀（分享链接里显示的服务器标识）
   --tier T           loopback（只听 127.0.0.1，默认）| public（听 0.0.0.0）
-  --count N          一次建几个（1-20，默认 1）
+  --count N          一次建几个（1-20，默认 1；--profile 时**每档**建 N 个）
   --cdn M            off（默认）| argo（只摆回源形态 + 回执 upstream，不起隧道）
                      | nginx（复用内核 cdn_apply.py 把 location 插进已有站点并 reload）
   --on-exist M       reuse（默认，复用已有节点不换凭据）| recreate（备份片段后重建）
@@ -93,6 +120,7 @@ install-preset.sh —— 无交互「按预设装节点」
 
 真证书（CDN 档 / --cdn nginx）: 用环境变量 SB_ARG_CERT_FILE / SB_ARG_KEY_FILE
 （与 kctl 的字段名一致）指一对已存在的 crt/key —— 内核与 nginx 共用同一张证书。
+--profile 时缺证书的档进回执 skipped[]（带原因），不算失败（契约 §10.1）。
 
 退出码: 0 成功 / 2 参数错 / 3 不支持 / 4 冲突 / 6 需要人工介入。
 EOF
@@ -166,7 +194,11 @@ while (( $# )); do
         -f)             [[ -n "${2:-}" ]] || die 2 INVALID_ARGUMENT "参数 -f 缺少值"
                         EXPLICIT_FILES+=("$2"); shift 2 ;;
         --preset)       [[ -n "${2:-}" ]] || die 2 INVALID_ARGUMENT "参数 --preset 缺少值"
-                        CLI[PRESET]="$2"; shift 2 ;;
+                        CLI[PRESET]="$2"; CLI_PRESET_EXPLICIT=1; shift 2 ;;
+        --profile)      [[ -n "${2:-}" ]] || die 2 INVALID_ARGUMENT "参数 --profile 缺少值"
+                        PROFILE="$2"; shift 2 ;;
+        --list-profiles) LIST_PROFILES=1; shift ;;
+        --include-internal) INCLUDE_INTERNAL=1; shift ;;
         --proto)        [[ -n "${2:-}" ]] || die 2 INVALID_ARGUMENT "参数 --proto 缺少值"
                         CLI[PROTO]="$2"; PROTO_EXPLICIT=1; shift 2 ;;
         --port)         [[ -n "${2:-}" ]] || die 2 INVALID_ARGUMENT "参数 --port 缺少值"
@@ -216,6 +248,21 @@ for _k in "${!CLI[@]}"; do
 done
 
 # ------------------------------------------------------------------ 参数校验
+# §10.2: --profile 与 --preset 互斥。只认**命令行显式**的 --preset ——
+# presets/defaults.conf 出厂就带着 PRESET=tcp-vision，那不该把人挡在 --profile 外面。
+if [[ -n "$PROFILE" ]]; then
+    (( CLI_PRESET_EXPLICIT )) && die 2 INVALID_ARGUMENT \
+        "--profile 与 --preset 互斥：要么装一整套（--profile），要么装单档（--preset）"
+    [[ -n "${CLI[PORT]:-}" ]] && die 2 INVALID_ARGUMENT \
+        "--profile 不接受 --port（一整套里每档端口由内核各挑一个空闲的，写死会撞端口）"
+    [[ "${PROTO_EXPLICIT:-0}" == "1" ]] && die 2 INVALID_ARGUMENT \
+        "--profile 不接受 --proto（每档自带协议，见 --list-profiles）"
+    # 出厂默认值 PRESET 在这里被忽略 —— 明确说一声，别让人以为它生效了
+    if [[ -n "$PRESET" && "$PRESET" != "$DEF_PRESET" ]]; then
+        logwarn "--profile 模式忽略 PRESET=$PRESET（来自默认值文件；组合以 presets/profiles.conf 为准）"
+    fi
+    PRESET=""
+fi
 case "$TIER" in loopback|public) ;; *) die 2 INVALID_ARGUMENT "--tier 只支持 loopback|public: $TIER" ;; esac
 case "$CDN_MODE" in off|argo|nginx) ;; *) die 2 INVALID_ARGUMENT "--cdn 只支持 off|argo|nginx: $CDN_MODE" ;; esac
 case "$ON_EXIST" in reuse|recreate) ;; *) die 2 INVALID_ARGUMENT "--on-exist 只支持 reuse|recreate: $ON_EXIST" ;; esac
@@ -253,49 +300,98 @@ map_rc() { # <kctl-rc> <code-string> → 本脚本退出码（契约 §5）
 }
 
 # ------------------------------------------------------------------ 预置查询
+# 一遍把 6 个协议的 schema.presets 摊成 plan.jsonl（每行一个预置 + 它属于哪个
+# 协议）。早先是"每查一个 id 就把 6 个协议的 schema 全跑一遍" —— profile 逐档
+# 校验时那是 O(条目数 × 协议数) 次 kctl 调用，纯浪费。
 PROTO_LIST=""
-preset_probe() { # <preset-id> → P_PROTO / P_ENTRY
-    local want="$1" p schema ent
-    if [[ -z "$PROTO_LIST" ]]; then
-        PROTO_LIST="$(kctl_json capabilities | python3 -c '
+PLAN_FILE=""
+
+probe_protos() {
+    [[ -n "$PROTO_LIST" ]] && return 0
+    PROTO_LIST="$(kctl_json capabilities | python3 -c '
 import json, sys
 try:
     print(" ".join(json.load(sys.stdin)["data"]["commands"]["server.node.create.params"]["protocols"]))
 except Exception:
     print("")
 ')"
-    fi
     [[ -n "$PROTO_LIST" ]] || die 3 UNSUPPORTED "kctl capabilities 没给出可建节点的协议清单（内核未装好?）"
+    return 0
+}
+
+build_plan() {
+    [[ -n "$PLAN_FILE" && -s "$PLAN_FILE" ]] && return 0
+    probe_protos
+    PLAN_FILE="$W/plan.jsonl"
+    : > "$PLAN_FILE"
+    local p
     for p in $PROTO_LIST; do
-        schema="$(kctl_json server node schema --proto "$p" 2>/dev/null)" || continue
-        ent="$(printf '%s' "$schema" | python3 -c '
+        kctl_json server node schema --proto "$p" 2>/dev/null | python3 -c '
 import json, sys
-want = sys.argv[1]
+proto = sys.argv[1]
 try:
     d = json.load(sys.stdin)
 except Exception:
     raise SystemExit(0)
 for it in (d.get("data") or {}).get("presets") or []:
-    if it.get("id") == want:
-        print(json.dumps(it, ensure_ascii=False))
-        break
-' "$want")"
-        if [[ -n "$ent" ]]; then
-            P_PROTO="$p"; P_ENTRY="$ent"; return 0
-        fi
+    it = dict(it)
+    it["proto"] = proto
+    print(json.dumps(it, ensure_ascii=False))
+' "$p" >> "$PLAN_FILE" || true
     done
-    return 1
+    return 0
+}
+
+preset_probe() { # <id | proto/id> → P_PROTO / P_ENTRY
+    local want="$1" hit
+    build_plan
+    hit="$(python3 - "$PLAN_FILE" "$want" <<'PY'
+import json, sys
+path, want = sys.argv[1], sys.argv[2]
+rows = []
+for line in open(path, encoding="utf-8"):
+    line = line.strip()
+    if line:
+        try:
+            rows.append(json.loads(line))
+        except Exception:
+            pass
+if "/" in want:                       # 显式协议：零歧义
+    proto, pid = want.split("/", 1)
+    for r in rows:
+        if r.get("proto") == proto and r.get("id") == pid:
+            print(json.dumps(r, ensure_ascii=False)); raise SystemExit(0)
+    raise SystemExit(1)
+for r in rows:                        # 省略协议：按 capabilities 的协议顺序取第一个
+    if r.get("id") == want:
+        print(json.dumps(r, ensure_ascii=False)); raise SystemExit(0)
+raise SystemExit(1)
+PY
+)" || return 1
+    [[ -n "$hit" ]] || return 1
+    P_PROTO="$(printf '%s' "$hit" | python3 -c 'import json,sys; print(json.load(sys.stdin)["proto"])')"
+    P_ENTRY="$hit"
+    return 0
 }
 
 proto_preset_ids() { # <proto> → 空格分隔 id
-    kctl_json server node schema --proto "$1" | python3 -c '
+    build_plan
+    python3 - "$PLAN_FILE" "$1" <<'PY'
 import json, sys
-try:
-    d = json.load(sys.stdin)
-except Exception:
-    print(""); raise SystemExit(0)
-print(" ".join(x.get("id") for x in (d.get("data") or {}).get("presets") or []))
-'
+path, proto = sys.argv[1], sys.argv[2]
+ids = []
+for line in open(path, encoding="utf-8"):
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        r = json.loads(line)
+    except Exception:
+        continue
+    if r.get("proto") == proto:
+        ids.append(r.get("id") or "")
+print(" ".join(i for i in ids if i))
+PY
 }
 
 # ------------------------------------------------------------------ 节点状态（幂等）
@@ -549,7 +645,406 @@ PY
 )
 }
 
+# ------------------------------------------------------------------ §10 --profile
+# 「一次装一整套」。组合只从 presets/profiles.conf 读（PCC 也只读它），
+# 本层**不解析预置、不拼内核 JSON**：逐档串行 fork 单档路径（--preset），
+# 再把每档的 JSON 回执聚合成 §10.2 的信封。好处是"建节点"的实现只有一份，
+# 单档修好了 profile 自动跟着好；代价是每档多一次进程启动（~1s，可接受）。
+load_profiles() { # <file>
+    local f="$1" line n=0 key
+    [[ -f "$f" ]] || die 3 UNSUPPORTED "找不到 $f（--profile / --list-profiles 需要它）"
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        n=$((n + 1))
+        line="${line%$'\r'}"
+        [[ "$line" =~ ^[[:space:]]*$ || "$line" =~ ^[[:space:]]*# ]] && continue
+        if [[ ! "$line" =~ ^[[:space:]]*([A-Z][A-Z0-9_]*)= ]]; then
+            die 2 INVALID_ARGUMENT "组合文件 $f 第 $n 行不是大写变量赋值: $line"
+        fi
+        key="${BASH_REMATCH[1]}"
+        case " $PROFILES_KEYS " in
+            *" $key "*) ;;
+            *) die 2 INVALID_ARGUMENT "组合文件 $f 第 $n 行是未知键: $key（允许: $PROFILES_KEYS）" ;;
+        esac
+        case "$line" in
+            *'$('*|*'`'*|*';'*|*'|'*|*'&'*|*'>'*|*'<'*)
+                die 2 INVALID_ARGUMENT "组合文件 $f 第 $n 行含命令字符: $line" ;;
+        esac
+        eval "$line" || die 2 INVALID_ARGUMENT "组合文件 $f 第 $n 行赋值失败: $line"
+    done < "$f"
+    return 0
+}
+
+profile_set() { # <name> → 该档的条目串（空 = 该档为空）
+    case "${1,,}" in
+        minimal)     printf '%s' "${PROFILE_MINIMAL:-}" ;;
+        recommended) printf '%s' "${PROFILE_RECOMMENDED:-}" ;;
+        full)        printf '%s' "${PROFILE_FULL:-}" ;;
+        internal)    printf '%s' "${PROFILE_INTERNAL:-}" ;;
+        *) return 1 ;;
+    esac
+}
+
+split_entries() { # <"a, b ,c"> → 每行一个（去空白/空项）
+    printf '%s' "$1" | tr ',' '\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | grep -v '^$' || true
+}
+
+is_cdn_capable() { # <entry-json> → 0 = 传输 ws/grpc/http/httpupgrade 且真证书（能挂 CDN）
+    printf '%s' "$1" | python3 -c '
+import json, sys
+try:
+    p = (json.load(sys.stdin).get("params") or {})
+except Exception:
+    raise SystemExit(1)
+tr = p.get("transport") or ""
+raise SystemExit(0 if tr in ("ws", "grpc", "http", "httpupgrade") and p.get("cert") == "real" else 1)
+' 2>/dev/null
+}
+
+needs_cert() { # <entry-json> → 0 = schema 的 requires 里要 cert_file/key_file
+    printf '%s' "$1" | python3 -c '
+import json, sys
+try:
+    req = json.load(sys.stdin).get("requires") or []
+except Exception:
+    raise SystemExit(1)
+raise SystemExit(0 if ("cert_file" in req or "key_file" in req) else 1)
+' 2>/dev/null
+}
+
+certs_given() { # 0 = 真给了一对存在的 crt/key
+    [[ -n "${SB_ARG_CERT_FILE:-}" && -f "${SB_ARG_CERT_FILE:-}" \
+       && -n "${SB_ARG_KEY_FILE:-}" && -f "${SB_ARG_KEY_FILE:-}" ]]
+}
+
+prof_skip_add() { # <spec> <reason>
+    python3 - "$1" "$2" <<'PY' >> "$W/prof_skipped.ndjson"
+import json, sys
+print(json.dumps({"preset": sys.argv[1], "reason": sys.argv[2]}, ensure_ascii=False))
+PY
+}
+
+prof_node_add() { # <child-json> <spec> → 把子回执的 nodes[] 补 preset/action/err 后追加
+    python3 - "$1" "$2" <<'PY' >> "$W/prof_nodes.ndjson"
+import json, sys
+try:
+    d = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception:
+    d = {}
+for n in (d.get("data") or {}).get("nodes") or []:
+    n = dict(n)
+    n["preset"] = sys.argv[2]
+    n["action"] = "reuse" if n.get("reused") else "create"
+    n["err"] = "" if n.get("ok") else (n.get("message") or "create failed")
+    print(json.dumps(n, ensure_ascii=False))
+PY
+}
+
+prof_fail_add() { # <spec> <code> <message>
+    python3 - "$1" "$2" "$3" <<'PY' >> "$W/prof_nodes.ndjson"
+import json, sys
+print(json.dumps({"tag": None, "preset": sys.argv[1], "proto": None, "port": None,
+                  "ok": False, "reused": False, "action": "error",
+                  "code": sys.argv[2] or "INTERNAL", "err": sys.argv[3] or "create failed"},
+                 ensure_ascii=False))
+PY
+}
+
+list_profiles_main() {
+    load_profiles "$PROFILES_FILE"
+    local -a names=(minimal recommended full internal)
+    local name set cnt first=1 line e
+    if [[ "$JSON" == "1" ]]; then
+        : > "$W/prof_list.ndjson"
+        for name in "${names[@]}"; do
+            set="$(profile_set "$name")" || set=""
+            python3 - "$W/prof_list.ndjson" "$name" "$set" <<'PY'
+import json, sys
+path, name, raw = sys.argv[1], sys.argv[2], sys.argv[3]
+items = [x.strip() for x in raw.split(",") if x.strip()]
+with open(path, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({"name": name, "count": len(items), "presets": items}, ensure_ascii=False) + "\n")
+PY
+        done
+        data=$(python3 - "$W/prof_list.ndjson" "$PROFILES_FILE" "${PROFILE_TERMINAL_ONLY:-}" <<'PY'
+import json, sys
+rows = [json.loads(l) for l in open(sys.argv[1], encoding="utf-8") if l.strip()]
+terms = [x for x in (sys.argv[3] or "").split() if x]
+names = [r["name"] for r in rows]
+print(json.dumps({"profiles": [r for r in rows if r["name"] != "internal"],
+                  "internal": next((r for r in rows if r["name"] == "internal"), {"name": "internal", "count": 0, "presets": []}),
+                  "terminal_only": terms,
+                  "profiles_file": sys.argv[2],
+                  "names": names}, ensure_ascii=False))
+PY
+)
+        emit_json 1 OK "listed" "$data"
+        exit 0
+    fi
+    printf 'presets/profiles.conf: %s\n\n' "$PROFILES_FILE"
+    printf '%-13s %-5s %s\n' "profile" "档数" "组合"
+    for name in "${names[@]}"; do
+        set="$(profile_set "$name")" || set=""
+        cnt=$(split_entries "$set" | wc -l | tr -d ' ')
+        if (( cnt == 0 )); then
+            printf '%-13s %-5s %s\n' "$name" 0 '（空）'
+        else
+            line=""
+            while IFS= read -r e; do
+                [[ -n "$e" ]] || continue
+                [[ -n "$line" ]] && line+=", "
+                line+="$e"
+            done < <(split_entries "$set")
+            printf '%-13s %-5s %s\n' "$name" "$cnt" "$line"
+        fi
+    done
+    printf '\n仅终端可用（不在 kctl 的 CREATE_PROTOS 里，非交互建不出来，任何 profile 都不含）: %s\n' \
+        "${PROFILE_TERMINAL_ONLY:-无}"
+    exit 0
+}
+
+profile_main() {
+    load_profiles "$PROFILES_FILE"
+    local -a specs=()
+    local set spec name
+    if ! set="$(profile_set "$PROFILE")"; then
+        die 2 INVALID_ARGUMENT "未知的 profile: $PROFILE（可用: minimal recommended full internal）"
+    fi
+    while IFS= read -r spec; do [[ -n "$spec" ]] && specs+=("$spec"); done < <(split_entries "$set")
+    if (( INCLUDE_INTERNAL )); then
+        while IFS= read -r spec; do
+            [[ -n "$spec" ]] || continue
+            case " ${specs[*]-} " in *" $spec "*) continue ;; esac
+            specs+=("$spec")
+        done < <(split_entries "${PROFILE_INTERNAL:-}")
+    fi
+    (( ${#specs[@]} )) || die 3 UNSUPPORTED \
+        "profile ${PROFILE} 在本内核是空的：组合里没有非交互可建的预置（见 --list-profiles）"
+
+    # ---- 先把整档校验完：条目不存在要在动手之前就退 2，不留半套 ----
+    local -a S_PROTO=() S_ID=() S_ENTRY=()
+    local i=0
+    for spec in "${specs[@]}"; do
+        if ! preset_probe "$spec"; then
+            allids=""
+            for p in $PROTO_LIST; do allids+=" $(proto_preset_ids "$p")"; done
+            die 2 INVALID_ARGUMENT "profile ${PROFILE} 里的条目不存在: $spec（可用:${allids:- 无}）"
+        fi
+        S_PROTO+=("$P_PROTO"); S_ENTRY+=("$P_ENTRY")
+        S_ID+=("$(printf '%s' "$P_ENTRY" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("id") or "")')")
+        i=$((i + 1))
+    done
+
+    # ---- dry-run：只算计划（契约 §10.5 ⑮ 就是数这个）----
+    if (( DRY_RUN )); then
+        : > "$W/prof_nodes.ndjson"; : > "$W/prof_skipped.ndjson"
+        i=0
+        for spec in "${specs[@]}"; do
+            python3 - "$W/prof_nodes.ndjson" "$spec" "${S_ID[$i]}" "${S_PROTO[$i]}" \
+                      "${S_ENTRY[$i]}" "$COUNT" "$TIER" "$CDN_MODE" <<'PY'
+import json, sys
+path, spec, pid, proto, entry, count, tier, cdn = sys.argv[1:9]
+pp = (json.loads(entry).get("params") or {})
+for _ in range(int(count)):
+    print(json.dumps({"tag": None, "preset": spec, "proto": proto, "port": None,
+                      "transport": pp.get("transport") or None,
+                      "security": pp.get("cert") or "none",
+                      "enc": bool(pp.get("ech")), "reused": False, "config": None,
+                      "ok": True, "action": "plan", "err": "", "dry_run": True,
+                      "tier": tier}, ensure_ascii=False),
+          file=open(path, "a", encoding="utf-8"))
+PY
+            i=$((i + 1))
+        done
+        data=$(python3 - "$W/prof_nodes.ndjson" "$PROJECT" "$PROFILE" "$TIER" "$CDN_MODE" <<'PY'
+import json, sys
+nodes = [json.loads(l) for l in open(sys.argv[1], encoding="utf-8") if l.strip()]
+print(json.dumps({"project": sys.argv[2], "profile": sys.argv[3], "preset": None,
+                  "tier": sys.argv[4], "dry_run": True,
+                  "params": {"tier": sys.argv[4], "count": None},
+                  "nodes": nodes, "count": len(nodes), "ok_count": len(nodes),
+                  "fail_count": 0, "skipped": [], "skipped_count": 0,
+                  "service": "unchanged",
+                  "cdn": {"mode": sys.argv[5], "applied": False,
+                          "reason": "dry-run: 未落地" if sys.argv[5] != "off" else ""}},
+                 ensure_ascii=False))
+PY
+)
+        if [[ "$JSON" == "1" ]]; then
+            emit_json 1 OK "dry-run" "$data"
+        else
+            printf 'dry-run: profile=%s tier=%s 档数=%d（每档 %s 个）\n' \
+                "$PROFILE" "$TIER" "${#specs[@]}" "$COUNT"
+            for spec in "${specs[@]}"; do
+                printf '  %s\n' "$spec"
+            done
+        fi
+        exit 0
+    fi
+
+    # ---- 真装：入口是 nginx 时先整体 preflight（缺 nginx/站点/证书 → 一台都不建）----
+    [[ "$CDN_MODE" == "nginx" ]] && cdn_nginx_preflight
+
+    : > "$W/prof_nodes.ndjson"; : > "$W/prof_skipped.ndjson"
+    FAIL_RC=0; FAIL_CODE=""; FAIL_MSG=""
+    local rc=0 child_out errf code msg
+    i=0
+    for spec in "${specs[@]}"; do
+        i=$((i + 1))
+        # 需要真证书而没给 → 进 skipped[]，不整单失败（契约 §10.1 最后一条）
+        if needs_cert "${S_ENTRY[$i-1]}" && ! certs_given; then
+            logwarn "跳过 $spec: 需要真证书"
+            prof_skip_add "$spec" "缺可信证书（没给 SB_ARG_CERT_FILE / SB_ARG_KEY_FILE）"
+            continue
+        fi
+        # CDN 档没有域名 → 建出来也接不上（客户端要连域名），同样记 skipped
+        if is_cdn_capable "${S_ENTRY[$i-1]}" && [[ -z "$DOMAIN" ]]; then
+            logwarn "跳过 $spec: CDN 档需要 --domain"
+            prof_skip_add "$spec" "缺域名（--domain）：CDN 档的 SNI/回源要靠它"
+            continue
+        fi
+        local -a cargs=(--preset "${S_ID[$i-1]}" --proto "${S_PROTO[$i-1]}" \
+                        --tier "$TIER" --count "$COUNT" --on-exist "$ON_EXIST" --json)
+        [[ -n "$DOMAIN" ]]     && cargs+=(--domain "$DOMAIN")
+        [[ -n "$TAG_PREFIX" ]] && cargs+=(--tag-prefix "$TAG_PREFIX")
+        # --cdn 只交给**能挂 CDN 的档**：UDP/REALITY/自签档被 --cdn 改写只会
+        # 变成"监听 127.0.0.1 却没人回源"的废节点。
+        if [[ "$CDN_MODE" != "off" ]] && is_cdn_capable "${S_ENTRY[$i-1]}"; then
+            cargs+=(--cdn "$CDN_MODE")
+        else
+            cargs+=(--cdn off)
+        fi
+        child_out="$W/prof.$i.json"; errf="$W/prof.$i.err"
+        rc=0
+        bash "$SELF_SCRIPT" "${cargs[@]}" >"$child_out" 2>"$errf" || rc=$?
+        [[ -s "$errf" ]] && sed 's/^/    /' "$errf" >&2
+        if (( rc == 0 )) && python3 -c '
+import json, sys
+try:
+    d = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception:
+    raise SystemExit(1)
+raise SystemExit(0 if d.get("ok") else 1)' "$child_out" 2>/dev/null; then
+            prof_node_add "$child_out" "$spec"
+            continue
+        fi
+        code=$(python3 -c '
+import json, sys
+try: print(json.load(open(sys.argv[1], encoding="utf-8")).get("code") or "INTERNAL")
+except Exception: print("INTERNAL")' "$child_out" 2>/dev/null)
+        msg=$(python3 -c '
+import json, sys
+try: print(json.load(open(sys.argv[1], encoding="utf-8")).get("message") or "create failed")
+except Exception: print("create failed")' "$child_out" 2>/dev/null)
+        if (( rc == 6 )); then
+            # 需要人工介入 = 缺先决条件，不是"装失败"：如实记 skipped 并带原因
+            logwarn "跳过 $spec: ${msg:-需要人工介入}"
+            prof_skip_add "$spec" "${msg:-需要人工介入}"
+            continue
+        fi
+        log "档 $spec 失败: ${code:-INTERNAL} ${msg:-}"
+        prof_fail_add "$spec" "$code" "$msg"
+        if (( FAIL_RC == 0 )); then FAIL_RC="$rc"; FAIL_CODE="$code"; FAIL_MSG="$msg"; fi
+    done
+
+    # ---- 聚合回执（契约 §10.2）----
+    local okcount failcount skipcount
+    okcount=$(python3 -c '
+import json, sys
+print(sum(1 for l in open(sys.argv[1], encoding="utf-8") if l.strip() and json.loads(l).get("ok")))' "$W/prof_nodes.ndjson")
+    failcount=$(python3 -c '
+import json, sys
+print(sum(1 for l in open(sys.argv[1], encoding="utf-8") if l.strip() and not json.loads(l).get("ok")))' "$W/prof_nodes.ndjson")
+    skipcount=$(wc -l < "$W/prof_skipped.ndjson" | tr -d ' ')
+    # 全跳过 / 一台没成：不许报成功（契约 §5 "不许失败但退 0"）
+    if (( okcount == 0 )) && (( failcount == 0 )); then
+        local why
+        why=$(python3 -c '
+import json, sys
+rows = [json.loads(l) for l in open(sys.argv[1], encoding="utf-8") if l.strip()]
+print("; ".join("%s: %s" % (r.get("preset"), r.get("reason")) for r in rows) or "没有可建的档")' "$W/prof_skipped.ndjson")
+        die 6 NEEDS_APPROVAL "profile ${PROFILE} 一档都没建成（全部跳过）: $why" \
+            "{\"profile\":\"$PROFILE\",\"step\":\"create\",\"skipped\":$skipcount}"
+    fi
+
+    CDN_DATA=$(python3 - "$W/prof_nodes.ndjson" "$CDN_MODE" "$W/prof.$i.json" <<'PY'
+import json, sys, glob, os
+nodesf, mode = sys.argv[1], sys.argv[2]
+nodes = [json.loads(l) for l in open(nodesf, encoding="utf-8") if l.strip()]
+okn = [n for n in nodes if n.get("ok")]
+if mode == "off":
+    print(json.dumps({"mode": "off", "applied": False, "reason": ""}, ensure_ascii=False)); raise SystemExit(0)
+best = None
+for f in sorted(glob.glob(os.path.join(os.path.dirname(nodesf), "prof.*.json"))):
+    try:
+        c = (json.load(open(f, encoding="utf-8")).get("data") or {}).get("cdn") or {}
+    except Exception:
+        continue
+    if c.get("applied"):
+        best = c
+if best:
+    print(json.dumps(best, ensure_ascii=False))
+elif mode == "argo":
+    port = next((n.get("port") for n in okn if n.get("port")), None)
+    print(json.dumps({"mode": "argo", "applied": False,
+                      "upstream": ("127.0.0.1:%s" % port) if port else None,
+                      "reason": "隧道与域名回写由 PCC 负责（本脚本不起 cloudflared）"},
+                     ensure_ascii=False))
+else:
+    print(json.dumps({"mode": mode, "applied": False, "reason": "未落地"}, ensure_ascii=False))
+PY
+)
+
+    okv=1; (( FAIL_RC != 0 )) && okv=0
+    msg="installed"; (( okv )) || msg="failed (部分档失败)"
+    data=$(python3 - "$W/prof_nodes.ndjson" "$W/prof_skipped.ndjson" "$PROJECT" \
+                  "$PROFILE" "$TIER" "$CDN_DATA" "$msg" <<'PY'
+import json, sys
+nodesf, skipf, project, profile, tier, cdn, msg = sys.argv[1:8]
+nodes = [json.loads(l) for l in open(nodesf, encoding="utf-8") if l.strip()]
+skipped = [json.loads(l) for l in open(skipf, encoding="utf-8") if l.strip()]
+okn = sum(1 for n in nodes if n.get("ok"))
+bad = len(nodes) - okn
+print(json.dumps({"project": project, "profile": profile, "preset": None,
+                  "tier": tier, "dry_run": False,
+                  "nodes": nodes, "count": len(nodes), "ok_count": okn,
+                  "fail_count": bad, "skipped": skipped, "skipped_count": len(skipped),
+                  "service": "reloaded", "cdn": json.loads(cdn or "{}")},
+                 ensure_ascii=False))
+PY
+)
+    if [[ "$JSON" == "1" ]]; then
+        emit_json "$okv" "$([[ $okv == 1 ]] && echo OK || echo PARTIAL)" "$msg" "$data"
+    else
+        printf '%s\n' "$data" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+print("profile=%s tier=%s 档数=%d ok=%d fail=%d skipped=%d" % (
+    d["profile"], d["tier"], d["count"], d["ok_count"], d["fail_count"], d["skipped_count"]))
+for n in d["nodes"]:
+    if n.get("ok"):
+        print("  %-8s %-28s %-26s port=%-6s %-7s %-8s%s" % (
+            "OK", n.get("preset"), n.get("tag"), n.get("port"),
+            n.get("transport") or "-", n.get("security") or "-",
+            "  (reused)" if n.get("reused") else ""))
+    else:
+        print("  %-8s %-28s %s %s" % ("FAILED", n.get("preset"), n.get("code"), n.get("err")))
+for s in d["skipped"]:
+    print("  %-8s %-28s %s" % ("SKIP", s.get("preset"), s.get("reason")))
+print("cdn: %s" % json.dumps(d.get("cdn"), ensure_ascii=False))
+'
+    fi
+    (( FAIL_RC == 0 )) && exit 0
+    exit "$FAIL_RC"
+}
+
 # ------------------------------------------------------------------ 主流程
+if (( LIST_PROFILES )); then
+    list_profiles_main
+fi
+if [[ -n "$PROFILE" ]]; then
+    profile_main
+fi
+
 if [[ -n "$CDN_REMOVE" ]]; then
     cdn_remove "$CDN_REMOVE"
     [[ "$JSON" == "1" ]] && emit_json 1 OK "removed" "$REMOVE_DATA"
