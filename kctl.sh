@@ -3273,7 +3273,16 @@ cmd_server_node_create() {
   for _k in "${NS_ORDER[@]}"; do
     # effective 覆盖**该协议的全部字段**（空值 → null），调用方可以拿它跟
     # schema.fields 逐项对齐; 别的协议的字段不会出现(不适用 ≠ 没生效)
-    printf '%s\t%s\n' "$_k" "${V[$_k]:-}" >>"$_eff"
+    #
+    # 预置覆盖且调用方没显式给的字段: 基线默认值**没有真的发给内核**, 所以
+    # 不能拿它当 effective（否则 real 证书的 CDN 预置会回执成默认的
+    # cert=reality，节点描述直接撒谎）。写空值，全部交给下面的"从落盘产物
+    # 读回"按证据填充。
+    if [[ -n "${PRESET_COVERED[$_k]:-}" && -z "${PV[$_k]:-}" ]]; then
+      printf '%s\t\n' "$_k" >>"$_eff"
+    else
+      printf '%s\t%s\n' "$_k" "${V[$_k]:-}" >>"$_eff"
+    fi
     [[ -n "${PV[$_k]:-}" ]] && printf '%s\n' "$_k" >>"$_givenf"
   done
   printf '%s\n' ${used[@]+"${used[@]}"} >"$_usedf"
@@ -3341,6 +3350,10 @@ try:
     eff["mux"] = bool((ib.get("multiplex") or {}).get("enabled"))
     if (tls.get("reality") or {}).get("enabled"):
         eff["cert"] = "reality"
+    elif not eff.get("cert") and tls.get("certificate_path"):
+        # 预置覆盖了 cert（基线没真的发下去）: 有证书文件就说明是 TLS 档，
+        # 具体 real/self 由预置请求值给出（内核就是按它做的）。
+        eff["cert"] = preset_exp.get("cert") if preset_exp.get("cert") in ("real", "self") else "real"
     # ---- 协议专属字段的回读（不回声请求值）----
     if proto == "shadowsocks" and ib.get("method"):
         eff["method"] = ib["method"]
@@ -3356,12 +3369,15 @@ try:
             eff["padding"] = pad or None
         else:
             eff["padding"] = None
-    # 接入方式只能"反推": 直连也可能监听 0.0.0.0, 所以只在请求过 CDN 时校正
-    if eff.get("access_mode") in ("cdn", "cdn-nginx"):
+    # 接入方式只能"反推": 直连也可能监听 0.0.0.0, 所以有请求值/预置时才校正。
+    # 预置覆盖 access_mode 时上面写的是空值，这里按端口+证书证据补回来。
+    if eff.get("access_mode") in ("cdn", "cdn-nginx") or \
+            (eff.get("access_mode") is None and eff.get("cert") in ("real", "self")):
         listen = str(eff.get("listen_addr") or "")
-        if listen.startswith("127."):
+        httpish = (tr.get("type") in ("ws", "grpc", "http", "httpupgrade"))
+        if eff.get("cert") in ("real", "self") and httpish and listen.startswith("127."):
             eff["access_mode"] = "cdn-nginx"
-        elif listen.startswith("0.0.0.0"):
+        elif eff.get("cert") in ("real", "self") and httpish and listen.startswith("0.0.0.0"):
             eff["access_mode"] = "cdn"
         else:
             eff["access_mode"] = "direct"
