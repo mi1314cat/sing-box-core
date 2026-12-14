@@ -92,7 +92,7 @@ add_config() {
     # ECHConfigList, mihomo/Clash 不支持) —— 实测 anytls/hysteria2/tuic
     # 端到端 3/3, 服务端无 "server rejected ECH"。
     # 这三个协议只走直连, 没有 CDN 在中间终结 TLS, 所以固定 direct。
-    sb_ask_ech "$CERT_DOMAIN" direct
+    sb_ask_ech "$CERT_DOMAIN" direct || return 1
     # 内核枚举只有 cubic / new_reno / bbr (option/tuic.go:8), 真正的校验在
     # sing-quic/tuic/service.go: 未知值直接 `unknown congestion control algorithm`
     # -> 建节点/启动 FATAL (实测 1.14.2 与 1.14.6 的 `sing-box check` 都失败)。

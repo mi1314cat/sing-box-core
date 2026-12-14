@@ -154,7 +154,7 @@ add_config() {
     fi
     sb_ask_multiplex trojan server; local _mux=$(sb_mux_json_server)
     # ECH 只在 CDN 模式问; 两个模板的 tls 行都要插
-    sb_ask_ech "$CERT_DOMAIN" "${ACCESS_MODE:-direct}"
+    sb_ask_ech "$CERT_DOMAIN" "${ACCESS_MODE:-direct}" || return 1
     # 名称必须在 ECH/接入方式确定之后才算 —— 见 sb_resolve_tag 的说明
     sb_resolve_tag "${SB_TAG_FORM:-tls}"
     tag="$tag$(tag_form_suffix "${SB_TAG_FORM:-tls}" "$SB_TAG_EXTRA")"

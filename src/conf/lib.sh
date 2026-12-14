@@ -1325,13 +1325,34 @@ sb_ask_ech() { # <域名> <ACCESS_MODE>
     # 不开启也要留下域名, 否则客户端片段会拼出一个空的 query_server_name
     SB_ECH_DOMAIN="$domain"
     sb_ech_supported "$mode" || return 0
-    # 非交互 (SB_ARG_ECH): 只支持 0/off (默认关闭)。1/on 需要按 COPY 的两种模式
-    # 分别生成密钥材料, 非交互路径暂不提供 —— 明确告知而不是静默降级。
+    # 非交互 (SB_ARG_ECH): 0/off 关闭; 1/on **真开**。
+    #   CDN 模式   : 只写客户端 query_server_name（私钥在 Cloudflare 手里）,
+    #                与批量路径 SB_BATCH_ECH 同一套语义, 不需要任何密钥材料。
+    #   直连模式   : 现场调 sb_ech_generate 生成内核 ECH 密钥对 —— 与交互菜单
+    #                同一份实现, 不许另写一份。
+    # 非法值直接报错; 生成失败也报错（返回非 0 让调用方中止）, 绝不"告警后按
+    # 关闭处理" —— 那会让 --preset 带 ech 的预置静默降级成没加密的节点。
+    # （旧实现只认 off, 5 条 ECH 预置在 CLI 建不出来 = 盘点 D4。）
     if sb_arg ECH >/dev/null; then
-        if sb_arg_any ECH 0 off false no ""; then
+        if sb_arg_any ECH 0 off false no; then
             return 0
         fi
-        print_warn "SB_ARG_ECH=1 暂未在非交互路径实现 (需要的密钥材料请走交互菜单), 本次按关闭处理"
+        if ! sb_arg_any ECH 1 on true yes; then
+            print_error "SB_ARG_ECH 非法: $(sb_arg ECH) (只接受 1/on 或 0/off)"
+            return 1
+        fi
+        if [[ "$mode" == "direct" ]]; then
+            if sb_ech_generate "$domain"; then
+                SB_ECH_ON=1; SB_ECH_MODE="direct"
+                print_ok "ECH 已启用 (内核模式, 密钥: $(basename "$SB_ECH_KEY_FILE"), 仅 sing-box 客户端)"
+            else
+                print_error "ECH 密钥生成失败: $domain (拒绝报告成功)"
+                return 1
+            fi
+        else
+            SB_ECH_ON=1; SB_ECH_MODE="cdn"
+            print_ok "ECH 已启用 (CDN 模式, 客户端将从 DNS 获取 ECHConfigList)"
+        fi
         return 0
     fi
     if [[ -n "${SB_BATCH:-}" ]]; then
@@ -1856,6 +1877,164 @@ sb_preset_get() {
     return 1
 }
 
+# <协议> <预置 id 或 1 起的序号> -> stdout: 序号; 找不到 return 1
+# 交互菜单用序号, 机器接口用 id（kctl create --preset grpc-video）——
+# 两种写法都必须落到**同一行**预置上, 不许各写一份解析。
+sb_preset_index() {
+    local proto="$1" want="$2" i=1 row n id
+    [[ -n "$want" ]] || return 1
+    n=$(sb_preset_count "$proto")
+    (( n > 0 )) || return 1
+    if [[ "$want" =~ ^[0-9]+$ ]]; then
+        (( 10#$want >= 1 && 10#$want <= n )) || return 1
+        printf '%s' "$(( 10#$want ))"
+        return 0
+    fi
+    for row in "${SB_PRESETS[@]}"; do
+        [[ "${row%%|*}" == "$proto" ]] || continue
+        id=$(printf '%s' "$row" | cut -d'|' -f2)
+        [[ "$id" == "$want" ]] && { printf '%s' "$i"; return 0; }
+        ((i++))
+    done
+    return 1
+}
+
+# <协议> -> stdout: 该协议全部预置 id, 空格分隔 (错误信息用)
+sb_preset_ids() {
+    local proto="$1" i=1 row
+    for row in "${SB_PRESETS[@]}"; do
+        [[ "${row%%|*}" == "$proto" ]] || continue
+        (( i > 1 )) && printf ' '
+        printf '%s' "$(printf '%s' "$row" | cut -d'|' -f2)"
+        ((i++))
+    done
+}
+
+# <协议> <第几行(1起)> -> stdout: 预置显示名 (① 隐匿优先 · REALITY)
+sb_preset_label() {
+    local want="$1" idx="$2" i=1 row
+    for row in "${SB_PRESETS[@]}"; do
+        [[ "${row%%|*}" == "$want" ]] || continue
+        if (( i == idx )); then
+            printf '%s' "$(printf '%s' "$row" | cut -d'|' -f3)"
+            return 0
+        fi
+        ((i++))
+    done
+    return 1
+}
+
+# 预置行 -> 全局 SB_PRESET_*。**交互菜单与非交互 --preset 共用这一份**,
+# 解析规则只写一次; 预置表本身也只有 SB_PRESETS 一份。
+#   $1=协议  $2=第几行(1起)
+sb_preset_apply() {
+    local proto="$1" idx="$2" tr mux flow cert tag extra row_get
+    SB_PRESET_TR=""; SB_PRESET_MUX=""; SB_PRESET_FLOW=""; SB_PRESET_CERT=""
+    SB_PRESET_TAG=""; SB_PRESET_ECH=0; SB_PRESET_PAD=0; SB_PRESET_CDN=0
+    # 不能用 read 拆: 表里空字段是 "| |" 这种连续分隔符, 而 read 按 IFS
+    # 折叠连续空白 —— 空列会被整个吞掉, 后面所有字段左移一位
+    # (曾导致 vmess/trojan/anytls 把 "reality" 读成 flow, CERT 永远空,
+    #  于是证书菜单回落到自签)。逐列按位置取最稳。
+    row_get=$(sb_preset_get "$proto" "$idx") || return 1
+    tr=$(printf '%s' "$row_get"   | cut -d'|' -f1)
+    mux=$(printf '%s' "$row_get"  | cut -d'|' -f2)
+    flow=$(printf '%s' "$row_get" | cut -d'|' -f3)
+    cert=$(printf '%s' "$row_get" | cut -d'|' -f4)
+    tag=$(printf '%s' "$row_get"   | cut -d'|' -f6)
+    extra=$(printf '%s' "$row_get" | cut -d'|' -f7)
+    # "无" 是占位符, 表示该协议没有这个维度
+    [[ "$tr"  == "无" ]] && tr=""
+    [[ "$flow" == "无" ]] && flow=""
+    [[ "$cert" == "无" ]] && cert=""
+    [[ "$mux"  == "无" ]] && mux=""
+    # 裸 TCP 留成显式的 "tcp" 而不是清空 —— 清空后与"用户没选预设"
+    # 无法区分, 于是传输菜单回落到默认 ws, 预置①的抗 DPI 定位就没了。
+    SB_PRESET_TR="$tr"; SB_PRESET_MUX="$mux"; SB_PRESET_FLOW="$flow"; SB_PRESET_CERT="$cert"
+    [[ "$mux" == "off" ]] && SB_PRESET_MUX=""
+    # 方案标识写进节点名 —— 用户在客户端列表里只能看到名字, 这是唯一的区分线索
+    SB_PRESET_TAG="$tag"
+    SB_PRESET_ECH=0; SB_PRESET_PAD=0; SB_PRESET_CDN=0
+    [[ "$extra" == *ech* ]] && SB_PRESET_ECH=1
+    [[ "$extra" == *pad* ]] && SB_PRESET_PAD=1
+    # 标签里带 CDN 的方案 (走 Cloudflare 回源)
+    [[ "$tag" == *CDN* ]] && SB_PRESET_CDN=1
+    # ECH 有两条路, 别用"必须 CDN"把其中一条堵死:
+    #   CDN    : ECHConfigList 私钥在 Cloudflare, 客户端从 DNS 自取 (通用)
+    #   内核   : 我们自己持密钥对 (服务端 ech.key_path + 客户端内联 PEM),
+    #            只对没有 CDN 可用的 anytls / hysteria2 / tuic 提供 ——
+    #            它们本来就没有 REALITY 可选, 内核 ECH 是唯一的 SNI 隐藏手段。
+    # 具体哪条由调用 sb_ask_ech 时传的 ACCESS_MODE 决定, 这里只负责把
+    # 预置标签里的 ECH 记下来 (清理标签留到 sb_resolve_tag, 那时才知道
+    # 实际开没开)。
+    # 防呆: ECH 与 Reality 是两套不同的藏 SNI 手段, 不能叠加 ——
+    # Reality 借的是真实站点的证书, 本来就没有"自己的 SNI" 可加密。
+    # 表里已经把它们分到不同行, 这里再兜一层底, 防止以后改表时踩进去。
+    if [[ "$SB_PRESET_ECH" == "1" && "$SB_PRESET_CERT" == "reality" ]]; then
+        SB_PRESET_ECH=0; SB_PRESET_CERT="selfsign"; SB_PRESET_FLOW=""
+        print_warn "ECH 不能与 Reality 同开, 已改为自签证书 + ECH"
+    fi
+    # 防呆: ECH 必须有证书可终结 TLS, 没有证书身份就没有 ClientHello 可加密
+    # 注意: 这里**不能**再加一条"证书必须能终结 TLS"的判断。真证书当然
+    # 能终结 TLS, 而且 CDN + ECH 恰恰就是配真证书用的 —— 之前那条防呆
+    # 只放行 selfsign/real, 把 CDN 预置的真证书判成"没有证书身份",
+    # 直接把 ECH 关了。属于自己加的、且与实际语义相反的规则。
+    return 0
+}
+
+# 预置 -> 非交互默认值。**调用方显式给过的 SB_ARG_<维度> 一律不覆盖**
+# （命令行 > -f > defaults.conf 的优先级在 install-preset.sh 侧决定,
+# 到了内核这里只剩"显式/未显式"两态）。
+# 只填内核本来就有的 SB_ARG_* 守卫, 不新增字段; 协议没有的维度没人读, 填了也无害。
+sb_preset_fill_args() { # <协议>
+    local proto="$1" tr cert mux _mc _mn _ms
+    # 传输: 预置表里 h2 是给人看的写法, 内核真实值叫 http
+    if ! sb_arg TRANSPORT >/dev/null; then
+        tr="${SB_PRESET_TR:-}"
+        [[ "$tr" == "h2" ]] && tr="http"
+        [[ -n "$tr" ]] && SB_ARG_TRANSPORT="$tr"
+    fi
+    # 证书: 预置表用中文/英文档位, 映射到 ask_cert 的真实取值
+    if ! sb_arg CERT >/dev/null; then
+        case "${SB_PRESET_CERT:-}" in
+            reality)      cert="reality" ;;
+            selfsign|self) cert="self" ;;
+            真证书|real)   cert="real" ;;
+            *)            cert="" ;;
+        esac
+        [[ -n "$cert" ]] && SB_ARG_CERT="$cert"
+    fi
+    # flow: 显式给过 flow（vision/none）时按显式的来, 预置的 vision 让位
+    if sb_arg FLOW >/dev/null; then
+        SB_PRESET_FLOW=""
+    fi
+    # multiplex 档位: 预置表 mux 列 = 档位 id (web/video/download) 或 off
+    if ! sb_arg MUX >/dev/null; then
+        mux="${SB_PRESET_MUX:-}"
+        if [[ -n "$mux" && "$mux" != "off" ]]; then
+            SB_ARG_MUX=1
+            read -r _mc _mn _ms <<< "$(sb_mux_tier_get "$mux")"
+            [[ -n "${_mc:-}" ]] && SB_ARG_MUX_MAXCONN="$_mc"
+            [[ -n "${_mn:-}" ]] && SB_ARG_MUX_MINSTR="$_mn"
+            [[ -n "${_ms:-}" ]] && SB_ARG_MUX_MAXSTR="$_ms"
+        fi
+    fi
+    # anytls padding: 预置标签带 pad → 显式写入内核默认方案
+    if [[ "${SB_PRESET_PAD:-0}" == "1" ]] && ! sb_arg PADDING >/dev/null; then
+        SB_ARG_PADDING="explicit"
+    fi
+    # ECH: 预置标签带 ech（hysteria2/tuic 的内核 ECH、vless/trojan 的 CDN ECH）
+    if [[ "${SB_PRESET_ECH:-0}" == "1" ]] && ! sb_arg ECH >/dev/null; then
+        SB_ARG_ECH=1
+    fi
+    # 接入方式: 预置标签带 CDN 的走 cdn（监听 0.0.0.0 供 Cloudflare 回源）。
+    # 不默认 cdn-nginx —— 内核不假设本机有 Nginx；要 nginx 终结 TLS 的由
+    # 调用方（install-preset.sh --cdn nginx）自己决定并落地。
+    if [[ "${SB_PRESET_CDN:-0}" == "1" ]] && ! sb_arg ACCESS_MODE >/dev/null; then
+        SB_ARG_ACCESS_MODE="cdn"
+    fi
+    return 0
+}
+
 # 预置方案菜单。不绕过提问 —— 只是把答案预填成默认值, 用户在后续
 # 每一步仍能改回去。设 SB_PRESET_TR / SB_PRESET_MUX / SB_PRESET_FLOW /
 # SB_PRESET_CERT, 各协议脚本在正常流程里读取。
@@ -1866,9 +2045,31 @@ sb_ask_preset() { # <协议> [菜单标题]
     # 每个节点都要从干净的状态起算, 否则批量或连开时会把上一个节点的选择
     # 带过来 (SB_ECH_ON / SB_TAG_FORM 都是全局变量)
     SB_ECH_ON=0; SB_ECH_MODE=""; SB_TAG_FORM=""; SB_TAG_EXTRA=""
-    # 非交互 (SB_ARG_PRESET): 非交互不需要预置方案菜单 —— 每个字段都由
-    # SB_ARG_* 显式给, 预置再插一手只会互相打架。值不做解释, 一律跳过。
-    if sb_arg PRESET >/dev/null; then return 0; fi
+    # 非交互 (SB_ARG_PRESET): 与交互菜单走**同一个** sb_preset_apply —— 预置表
+    # 只有 SB_PRESETS 一份, 解析也只有这一份。
+    #
+    # 旧行为是 `if sb_arg PRESET; then return 0; fi`（盘点 D3）: 非交互路径把预置
+    # 原样丢掉, 于是 kctl create --preset / PCC 的"按预设无交互安装"永远拿到
+    # "没有预设"的效果, 契约里挂着一个不生效的参数。
+    # 现在的语义: 预置 = 一组**默认值**, 只补调用方没显式给的维度
+    # （sb_preset_fill_args 只在 SB_ARG_<维度> 未设置时才写）。
+    if sb_arg PRESET >/dev/null; then
+        local _preset _pidx
+        _preset=$(sb_arg PRESET)
+        case "$_preset" in
+            ""|none|off) return 0 ;;      # none = schema 里"不用预置"的默认值
+        esac
+        _pidx=$(sb_preset_index "$proto" "$_preset") || {
+            print_error "预置方案不存在: $_preset (可用: $(sb_preset_ids "$proto"))"
+            return 1
+        }
+        sb_preset_apply "$proto" "$_pidx" || {
+            print_error "预置方案解析失败: $_preset"; return 1
+        }
+        sb_preset_fill_args "$proto"
+        print_ok "预置方案: $(sb_preset_label "$proto" "$_pidx")"
+        return 0
+    fi
     if [[ -n "${SB_BATCH:-}" ]]; then return 0; fi
     local n; n=$(sb_preset_count "$proto")
     (( n == 0 )) && return 0
@@ -1888,56 +2089,9 @@ sb_ask_preset() { # <协议> [菜单标题]
         "${DIM:-}(回答每一个问题)${RESET}" >&2
     local c; c=$(safe_read "选择" "1")
     if [[ "$c" =~ ^[0-9]+$ ]] && (( c >= 1 && c <= n )); then
-        local tr mux flow cert tag extra row_get
-        # 不能用 read 拆: 表里空字段是 "| |" 这种连续分隔符, 而 read 按 IFS
-        # 折叠连续空白 —— 空列会被整个吞掉, 后面所有字段左移一位
-        # (曾导致 vmess/trojan/anytls 把 "reality" 读成 flow, CERT 永远空,
-        #  于是证书菜单回落到自签)。逐列按位置取最稳。
-        row_get=$(sb_preset_get "$proto" "$c")
-        tr=$(printf '%s' "$row_get"   | cut -d'|' -f1)
-        mux=$(printf '%s' "$row_get"  | cut -d'|' -f2)
-        flow=$(printf '%s' "$row_get" | cut -d'|' -f3)
-        cert=$(printf '%s' "$row_get" | cut -d'|' -f4)
-        tag=$(printf '%s' "$row_get"   | cut -d'|' -f6)
-        extra=$(printf '%s' "$row_get" | cut -d'|' -f7)
-        SB_PRESET_TR=""; SB_PRESET_MUX=""; SB_PRESET_FLOW=""; SB_PRESET_CERT=""
-        # "无" 是占位符, 表示该协议没有这个维度
-        [[ "$tr"  == "无" ]] && tr=""
-        [[ "$flow" == "无" ]] && flow=""
-        [[ "$cert" == "无" ]] && cert=""
-        [[ "$mux"  == "无" ]] && mux=""
-        # 裸 TCP 留成显式的 "tcp" 而不是清空 —— 清空后与"用户没选预设"
-        # 无法区分, 于是传输菜单回落到默认 ws, 预置①的抗 DPI 定位就没了。
-        SB_PRESET_TR="$tr"; SB_PRESET_MUX="$mux"; SB_PRESET_FLOW="$flow"; SB_PRESET_CERT="$cert"
-        [[ "$mux" == "off" ]] && SB_PRESET_MUX=""
-        # 方案标识写进节点名 —— 用户在客户端列表里只能看到名字, 这是唯一的区分线索
-        SB_PRESET_TAG="$tag"
-        SB_PRESET_ECH=0; SB_PRESET_PAD=0; SB_PRESET_CDN=0
-        [[ "$extra" == *ech* ]] && SB_PRESET_ECH=1
-        [[ "$extra" == *pad* ]] && SB_PRESET_PAD=1
-        # 标签里带 CDN 的方案 (走 Cloudflare 回源)
-        [[ "$tag" == *CDN* ]] && SB_PRESET_CDN=1
-        # ECH 有两条路, 别用"必须 CDN"把其中一条堵死:
-        #   CDN    : ECHConfigList 私钥在 Cloudflare, 客户端从 DNS 自取 (通用)
-        #   内核   : 我们自己持密钥对 (服务端 ech.key_path + 客户端内联 PEM),
-        #            只对没有 CDN 可用的 anytls / hysteria2 / tuic 提供 ——
-        #            它们本来就没有 REALITY 可选, 内核 ECH 是唯一的 SNI 隐藏手段。
-        # 具体哪条由调用 sb_ask_ech 时传的 ACCESS_MODE 决定, 这里只负责把
-        # 预置标签里的 ECH 记下来 (清理标签留到 sb_resolve_tag, 那时才知道
-        # 实际开没开)。
-        # 防呆: ECH 与 Reality 是两套不同的藏 SNI 手段, 不能叠加 ——
-        # Reality 借的是真实站点的证书, 本来就没有"自己的 SNI" 可加密。
-        # 表里已经把它们分到不同行, 这里再兜一层底, 防止以后改表时踩进去。
-        if [[ "$SB_PRESET_ECH" == "1" && "$SB_PRESET_CERT" == "reality" ]]; then
-            SB_PRESET_ECH=0; SB_PRESET_CERT="selfsign"; SB_PRESET_FLOW=""
-            print_warn "ECH 不能与 Reality 同开, 已改为自签证书 + ECH"
-        fi
-        # 防呆: ECH 必须有证书可终结 TLS, 没有证书身份就没有 ClientHello 可加密
-        # 注意: 这里**不能**再加一条"证书必须能终结 TLS"的判断。真证书当然
-        # 能终结 TLS, 而且 CDN + ECH 恰恰就是配真证书用的 —— 之前那条防呆
-        # 只放行 selfsign/real, 把 CDN 预置的真证书判成"没有证书身份",
-        # 直接把 ECH 关了。属于自己加的、且与实际语义相反的规则。
-        print_ok "预置方案: $(echo "${SB_PRESETS[@]}" | grep "^${proto}|" | sed -n "${c}p" | cut -d'|' -f3)"
+        # 解析只有 sb_preset_apply 一份（与 --preset 非交互路径共用）
+        sb_preset_apply "$proto" "$c" || return 0
+        print_ok "预置方案: $(sb_preset_label "$proto" "$c")"
         print_info "下面仍会逐项确认, 想改直接选别的即可"
     fi
     return 0

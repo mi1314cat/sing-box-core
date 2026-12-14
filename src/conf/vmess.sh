@@ -200,7 +200,7 @@ EOF
 
     # ECH 必须放在 CERT_MODE 的 case **之后**: 那个分支是用 jq 整体替换
     # .inbounds[0].tls 的, 放前面会被冲掉。
-    sb_ask_ech "$CERT_DOMAIN" "${ACCESS_MODE:-direct}"
+    sb_ask_ech "$CERT_DOMAIN" "${ACCESS_MODE:-direct}" || return 1
     local _ech=$(sb_ech_json_server)
     [[ -n "$_ech" ]] && base=$(echo "$base" | jq --argjson ec "{$_ech}" '.inbounds[0].tls += $ec')
     backup_config config

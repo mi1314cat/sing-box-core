@@ -2529,6 +2529,12 @@ def build_presets(names):
                 params["ech"] = True
             if "pad" in extra and "padding" in names:
                 params["padding"] = "explicit"
+        # CDN 预置 = 监听 0.0.0.0 供 Cloudflare 回源（内核的 access_mode=cdn）。
+        # 必须放进 params: 前端预填、create 判断"预置覆盖了哪些字段"、回执校验
+        # 都读这一份, 否则 create 会把基线的 access_mode=direct 一起发下去,
+        # 把预置的 CDN 意图顶掉。
+        if "CDN" in tag and "access_mode" in names:
+            params["access_mode"] = "cdn"
         item = {"id": pid, "label": label, "params": params, "note": desc, "tag": tag}
         if params.get("cert") == "real":
             item["requires"] = ["cert_file", "key_file"]
@@ -2689,8 +2695,9 @@ def build_fields():
             "少数中间设备对分片 TLS 有 bug。只影响客户端产物；Reality/ECH 节点不需要。", advanced=True)
     if SP["ech"]:
         fld("ech", "ECH (加密 ClientHello)", "bool", False, "advanced",
-            "非交互路径内核当前只认关闭：传 true 会打印告警并按关闭处理"
-            "（ECH 需要按 CDN/直连两种模式生成密钥材料，只有交互菜单里有）。", advanced=True)
+            "true=真的开启 ECH：CDN 接入写客户端的 query_server_name（私钥在 Cloudflare）；"
+            "直连（CAS 终结 TLS 的 anytls/hysteria2/tuic）现场生成 ECH 密钥对并写服务端 key_path。"
+            "密钥生成失败时 create 直接失败，不会退回关闭。", advanced=True)
     if SP["utls"]:
         fld("utls_fp", "uTLS 指纹", "enum", UTLS_DEFAULT, "advanced",
             "客户端 ClientHello 指纹。白名单是内核逐个 sing-box check 实测通过的子集（%d 个）；"
@@ -2698,8 +2705,10 @@ def build_fields():
             % (len(UTLS_VALUES), UTLS_DEFAULT),
             values=UTLS_VALUES, advanced=True)
     fld("preset", "预置方案", "text", "none", "preset",
-        "非交互路径内核**一律忽略**此值（sb_ask_preset 有 SB_ARG_PRESET 守卫直接 return），"
-        "预置只用于前端把 presets[] 的 params 预填进表单；传什么都不会改变节点形态。", advanced=True)
+        "取 presets[].id（如 tcp-vision / grpc-video / ws-cdn / tuic-ech）。内核按"
+        "「显式字段 > 预置 > 基线默认值」解析：预置只补你没显式给的维度，"
+        "显式字段永远优先。none=不用预置。需要真证书的预置（CDN 档）必须同时给 cert_file/key_file。",
+        advanced=True)
     return F
 
 
@@ -2753,6 +2762,9 @@ if mode == "plan":
         "generated": SP["generated"],
         "cert_values": CERT_VALUES,
         "types": {f["name"]: f["type"] for f in FIELDS},
+        # 与 schema.presets 同源（都走 build_presets ← lib.sh 的 SB_PRESETS）:
+        # create 用它校验 --preset 的名字、并判断预置覆盖了哪些字段。
+        "presets": build_presets(set(NAMES)),
     }, ensure_ascii=False))
     raise SystemExit(0)
 
@@ -3024,6 +3036,44 @@ cmd_server_node_create() {
   rm -f "$planerr"
   [[ -n "$plan" ]] || _json_fail INTERNAL "字段表为空（拒绝凭空建节点）" "null" 1
 
+  # ---- 预置方案（D3）----
+  # 预置表只有 lib.sh 的 SB_PRESETS 一份，解析也只有内核的 sb_preset_apply 一份；
+  # 这里**不解析**预置行，只做两件适配层该做的事:
+  #   ① 名字不认识 → INVALID_ARGUMENT(2)（拖到内核里报就是 INTERNAL，调用方分不清）；
+  #   ② 预置覆盖的字段**不再下发 create 基线默认值** —— 否则 create 总会先把
+  #      SB_ARG_TRANSPORT=tcp / SB_ARG_CERT=reality / SB_ARG_MUX=0 / SB_ARG_ECH=0
+  #      这些基线塞进环境，内核"只补未显式给过的维度"的预置解析永远没机会生效。
+  #      显式给了的同名字段照常下发（命令行 > 预置）。
+  local preset_id="${PV[preset]:-}" preset_expected="{}" preset_ids_json="[]"
+  local -a preset_cover=()
+  case "$preset_id" in ""|none) preset_id="" ;; esac
+  if [[ -n "$preset_id" ]]; then
+    local _pj
+    _pj=$(jq -c --arg id "$preset_id" '.presets[]? | select(.id == $id)' <<<"$plan")
+    if [[ -z "$_pj" ]]; then
+      preset_ids_json=$(jq -c '[.presets[]?.id]' <<<"$plan")
+      _json_fail INVALID_ARGUMENT \
+        "预置方案不存在: $preset_id（$proto 可用: $(jq -r '.presets[]?.id' <<<"$plan" | paste -sd, - | sed 's/,/, /g')）" \
+        "{\"field\":\"preset\",\"presets\":$preset_ids_json}" 2
+    fi
+    preset_expected=$(jq -c '.params // {}' <<<"$_pj")
+    while IFS= read -r _k; do [[ -n "$_k" ]] && preset_cover+=("$_k"); done \
+      < <(jq -r '(.params // {}) | keys[]' <<<"$_pj")
+    # 需要真证书的预置（CDN 那一档）必须同时给 cert_file/key_file:
+    # 内核里会报"SB_ARG_CERT=real 需要 ..."但那是 INTERNAL(1)，调用方分不清
+    # 是参数没给还是内核坏了。cert 被显式改成 self/reality 时不适用。
+    if [[ "$(jq -r '.params.cert // ""' <<<"$_pj")" == "real" ]]; then
+      case "${PV[cert]:-}" in
+        ""|real)
+          [[ -n "${PV[cert_file]:-}" && -n "${PV[key_file]:-}" ]] || _json_fail INVALID_ARGUMENT \
+            "预置 $preset_id 需要真证书: 请同时给 cert_file / key_file（$(jq -r '.label' <<<"$_pj")）" \
+            "{\"field\":\"cert_file\",\"preset\":\"$preset_id\"}" 2 ;;
+      esac
+    fi
+  fi
+  local -A PRESET_COVERED=()
+  for _k in ${preset_cover[@]+"${preset_cover[@]}"}; do PRESET_COVERED["$_k"]=1; done
+
   local -a NS_ORDER=() NS_SECRET=() NS_GEN=()
   local -A V=()                       # 字段 → create 基线(plan.defaults)
   local _k _v
@@ -3138,8 +3188,12 @@ cmd_server_node_create() {
     "SB_BACKUP_DIR=$ROOT/backup" "SB_BIN=$bin" "SB_SERVICE=sing-box"
   )
   # 字段 → SB_ARG_<NAME> 只差大小写。顺序固定成 plan.order（= schema 的渲染顺序）。
+  # 预置覆盖的字段且调用方没显式给 → 不下发基线（见上方 D3 注释），由内核按预置填。
   for _k in "${NS_ORDER[@]}"; do
     local _fv="${V[$_k]:-}"
+    if [[ -n "${PRESET_COVERED[$_k]:-}" && -z "${PV[$_k]:-}" ]]; then
+      continue
+    fi
     [[ -n "$_fv" ]] && env_args+=("SB_ARG_${_k^^}=$_fv")
   done
   env_args+=("SB_NO_NAME_PROMPT=1")
@@ -3224,9 +3278,14 @@ cmd_server_node_create() {
   done
   printf '%s\n' ${used[@]+"${used[@]}"} >"$_usedf"
   printf '%s\n' ${overridden[@]+"${overridden[@]}"} >"$_overf"
-  local receipt; receipt="$(python3 - "$proto" "$tag" "$port_out" "$cfg" "$_eff" "$_usedf" "$_overf" "$_givenf" "$order_s" "$secret_s" <<'PY'
+  local receipt; receipt="$(python3 - "$proto" "$tag" "$port_out" "$cfg" "$_eff" "$_usedf" "$_overf" "$_givenf" "$order_s" "$secret_s" "$preset_id" "$preset_expected" <<'PY'
 import json, os, sys
 proto, tag, port, cfg, efff, usedf, overf, givenf, order_s, secret_s = sys.argv[1:11]
+preset_id = sys.argv[11] or ""
+try:
+    preset_exp = json.loads(sys.argv[12] or "{}") or {}
+except Exception:
+    preset_exp = {}
 
 
 def lines(path):
@@ -3339,11 +3398,31 @@ except Exception:
 # warnings: 只在**调用方明确要求过**的字段上比对"请求值 vs 落盘值"。
 # 基线默认值不产生告警 —— 否则每个节点都会挂着一条与用户无关的噪音。
 warn = []
-if "preset" in given and req.get("preset") not in (None, "none"):
-    warn.append("preset=%s 被内核忽略: 非交互路径 sb_ask_preset 直接 return, 预置只用于前端预填"
-                % req.get("preset"))
+# 预置（D3）: 请求了就必须真的落到产物上。只比对调用方**没显式给**的键
+# （显式字段本来就优先于预置）。padding 不比对: 预置的 "explicit" 会被
+# 内核改写成等价的方案正文，两者语义相同。
+if preset_id and preset_exp:
+    for _pk, _want in preset_exp.items():
+        if _pk in given or _pk in ("padding",) or _pk not in eff:
+            continue
+        _got = eff.get(_pk)
+        # flow 的两种写法是同一个东西: schema/预置写 "vision"，落盘是内核真值
+        # "xtls-rprx-vision" —— 不归一化就会给每个 Reality 节点挂一条假告警。
+        if _pk == "flow":
+            norm = lambda v: "vision" if v in ("vision", "xtls-rprx-vision") else v
+            if norm(_got) != norm(_want):
+                warn.append("preset=%s 期望 flow=%s, 实际 %s" % (preset_id, _want, _got))
+            continue
+        if isinstance(_want, bool) or _pk in ("mux", "ech", "fragment"):
+            if bool(_got) != bool(_want):
+                warn.append("preset=%s 期望 %s=%s, 实际 %s" % (preset_id, _pk, _want, _got))
+        elif _pk == "access_mode":
+            if _got not in ("cdn", "cdn-nginx"):
+                warn.append("preset=%s 期望 access_mode=cdn, 实际 %s" % (preset_id, _got))
+        elif str(_got) != str(_want):
+            warn.append("preset=%s 期望 %s=%s, 实际 %s" % (preset_id, _pk, _want, _got))
 if "ech" in given and req.get("ech") is True and eff.get("ech") is not True:
-    warn.append("ech=true 未生效: 内核非交互路径当前只实现关闭 (需要 ECH 密钥材料)")
+    warn.append("ech=true 未生效: 内核拒绝开启时 create 会失败；这里说明产物里没有 ECH")
 if "access_mode" in given and req.get("access_mode") in ("cdn", "cdn-nginx") \
         and eff.get("access_mode") != req.get("access_mode"):
     warn.append("access_mode=%s 未生效: 该传输/证书走不了 CDN, 内核回落 %s"

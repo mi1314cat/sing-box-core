@@ -246,7 +246,7 @@ add_config() {
     # ECHConfigList, mihomo/Clash 不支持) —— 实测 anytls/hysteria2/tuic
     # 端到端 3/3, 服务端无 "server rejected ECH"。
     # 这三个协议只走直连, 没有 CDN 在中间终结 TLS, 所以固定 direct。
-    sb_ask_ech "$CERT_DOMAIN" direct
+    sb_ask_ech "$CERT_DOMAIN" direct || return 1
     ask_anytls_padding || return 1
 
     idx=$(get_next_index "$PROTO"); file="$SB_CONFIG_DIR/$PROTO-$idx.json"; tag="${PROTO}${idx}"

@@ -225,7 +225,7 @@ add_config() {
     # ECH 只在 CDN 模式问 (直连时加密自己的 SNI 没有收益, 还多一份 config 要维护);
     # Reality 与 CDN 互斥, 这里不会命中。
     if [[ "${CERT_MODE:-}" != "reality" ]]; then
-        sb_ask_ech "$CERT_DOMAIN" "${ACCESS_MODE:-direct}"
+        sb_ask_ech "$CERT_DOMAIN" "${ACCESS_MODE:-direct}" || return 1
         local ech_srv=$(sb_ech_json_server)
         [[ -n "$ech_srv" ]] && tls_line="$tls_line, $ech_srv"
     fi
