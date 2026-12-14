@@ -214,6 +214,30 @@ PY
                 && ok "清理测试节点 $tag" || bad "清理测试节点 $tag 失败"
         fi
     fi
+    # 预置标签会把中文写进 tag（shadowsocks 的 ss-web → "-plain-网页"）。
+    # create 能产出就必须能按同一个 tag 删掉 —— 否则"建得出来删不掉"。
+    P3=$(free_port)
+    OUTJ3="$TMP/create_ss.json"
+    rc=0
+    kctl_j server node create --proto shadowsocks --params \
+        "{\"preset\":\"ss-web\",\"port\":$P3,\"listen_addr\":\"127.0.0.1\",\"server_addr\":\"198.51.100.10\"}" \
+        > "$OUTJ3" 2>"$TMP/create_ss.err" || rc=$?
+    tag3=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print((d.get("data") or {}).get("node") or "")' "$OUTJ3" 2>/dev/null)
+    if (( rc == 0 )) && [[ -n "$tag3" ]]; then
+        rc3=0
+        kctl_j server node remove --name "$tag3" >"$TMP/rm_ss.json" 2>"$TMP/rm_ss.err" || rc3=$?
+        if (( rc3 == 0 )) && python3 -c '
+import json, sys
+d = json.load(open(sys.argv[1]))
+sys.exit(0 if (d.get("ok") and (d.get("data") or {}).get("deleted")) else 1)' "$TMP/rm_ss.json" 2>/dev/null; then
+            ok "非 ASCII 预置 tag 能删回来（create $tag3 → remove OK）"
+        else
+            bad "非 ASCII 预置 tag 删不掉 (rc=$rc3 tag=$tag3): $(head -1 "$TMP/rm_ss.err")"
+        fi
+    else
+        bad "创建 shadowsocks ss-web 失败 (rc=$rc): $(head -2 "$TMP/create_ss.err")"
+    fi
+
     # 未知预置在适配层就该 2（不该拖到内核里变成 INTERNAL 1）
     P2=$(free_port)
     rc=0; kctl_j server node create --params "{\"preset\":\"nope-preset\",\"port\":$P2}" >"$TMP/u.json" 2>/dev/null || rc=$?

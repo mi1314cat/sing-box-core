@@ -3519,8 +3519,16 @@ cmd_server_node_remove() {
   fi
   [[ "$name" == *.json ]] && name="${name%.json}"
   [[ -n "$name" ]] || _json_fail INVALID_ARGUMENT "--name 归一化后为空" '{"field":"name"}' 2
-  [[ "$name" =~ ^[A-Za-z0-9._:-]+$ ]] \
-    || _json_fail INVALID_ARGUMENT "--name 含非法字符（只允许字母/数字/._:-）: $name" '{"field":"name"}' 2
+  # tag 的合法性必须与 create 能产出的 tag **对称**: 预置标签会把中文写进节点名
+  # (shadowsocks 的 ss-web → "-plain-网页"), 只允许 ASCII 会让这种节点建得出来
+  # 却删不掉（"建完无法回收"）。所以这里只拒绝**危险字符**: 空白/控制符、
+  # 路径分隔、shell 通配符与引号 —— 删除实现里 tag 会进 glob 与文件路径。
+  case "$name" in
+    *[[:space:]]*|*[[:cntrl:]]*|*/*|*\**|*\?*|*\[*|*\]*|*\\*|*\"*|*\'*|*\$*|*';'*|*'&'*|*'|'*|*'<'*|*'>'*|*'('*|*')'*)
+      _json_fail INVALID_ARGUMENT \
+        "--name 含危险字符（空白/控制符/路径/shell 通配符/引号都不行）: $name" \
+        '{"field":"name"}' 2 ;;
+  esac
 
   # ---- 定位节点: 按 inbound tag 精确匹配（tag 才是稳定标识, 文件名只是载体）----
   local cfg="" f iptag port="" itype="" confdir="" module="" bin="" deleted="false"
