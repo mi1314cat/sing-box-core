@@ -885,6 +885,8 @@ PY
     [[ "$CDN_MODE" == "nginx" ]] && cdn_nginx_preflight
 
     : > "$W/prof_nodes.ndjson"; : > "$W/prof_skipped.ndjson"
+    # 给子进程的"清空 PORT"覆盖文件（见下面 cargs 里为什么需要）
+    printf 'PORT=\n' > "$W/profile-child.conf"
     FAIL_RC=0; FAIL_CODE=""; FAIL_MSG=""
     local rc=0 child_out errf code msg
     i=0
@@ -904,6 +906,10 @@ PY
         fi
         local -a cargs=(--preset "${S_ID[$i-1]}" --proto "${S_PROTO[$i-1]}" \
                         --tier "$TIER" --count "$COUNT" --on-exist "$ON_EXIST" --json)
+        # 子进程会**再读一遍** presets/defaults.conf：那里若写了 PORT，每一档都会
+        # 去抢同一个端口（第 2 档必 CONFLICT）。用一张只写 PORT= 的 -f 把它清空
+        # （-f 覆盖 defaults.conf，命令行又覆盖 -f，所以不会影响任何显式值）。
+        cargs+=(-f "$W/profile-child.conf")
         [[ -n "$DOMAIN" ]]     && cargs+=(--domain "$DOMAIN")
         [[ -n "$TAG_PREFIX" ]] && cargs+=(--tag-prefix "$TAG_PREFIX")
         # --cdn 只交给**能挂 CDN 的档**：UDP/REALITY/自签档被 --cdn 改写只会
