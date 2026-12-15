@@ -257,6 +257,52 @@ kctl_refresh(){ # 0=已刷新或本来就一致 / 1=刷新失败(只 warn, 不�
     kctl_land "$SRC_DIR/$KCTL_FILE" "$SRV_ROOT"
 }
 
+# ---------- 无交互预设安装产物 (install-preset.sh / presets/ / tools/) ----------
+#
+# 它们和 kctl.sh 一样不在 src/ 下, rsync_files/do_server 的 cp 覆盖不到。
+# 全新安装与自动更新都必须把它们落到安装根, 否则重装后 install-preset.sh
+# 不存在, PCC 的"按预设安装"落不了地。文件清单只在这里维护一份:
+#   安装(do_server) / 更新(rsync_files) / 备份(backup_scripts) / 回滚(restore_scripts)
+# 都读它, 避免四处漂移。
+DIST_ROOT_FILES=(
+    "install-preset.sh"
+    "presets/defaults.conf"
+    "presets/profiles.conf"
+    "tools/check_preset_install.sh"
+    "tools/check_preset_cli.sh"
+)
+
+# 从 $SRC_DIR 落一份到安装根。0=全部成功; 1=有缺文件或写入失败 (调用方决定 die/回滚)
+dist_root_sync(){ # $1=安装根
+    local root="${1:-}" rel src dst mode tmp rc=0
+    [[ -n "$root" ]] || return 1
+    for rel in "${DIST_ROOT_FILES[@]}"; do
+        src="$SRC_DIR/$rel"
+        dst="$root/$rel"
+        if [[ ! -f "$src" ]]; then
+            warn "更新源缺少 $rel (无交互预设安装不完整)"
+            rc=1; continue
+        fi
+        case "$rel" in *.sh) mode=0755 ;; *) mode=0644 ;; esac
+        if [[ -f "$dst" ]] && cmp -s "$src" "$dst" 2>/dev/null; then
+            [[ "$mode" == "0755" ]] && { [[ -x "$dst" ]] || chmod 0755 "$dst" 2>/dev/null; }
+            continue
+        fi
+        mkdir -p "$(dirname "$dst")" 2>/dev/null || { rc=1; continue; }
+        tmp="$(dirname "$dst")/.$(basename "$dst").new.$$"
+        if cp -f "$src" "$tmp" 2>/dev/null \
+           && chmod "$mode" "$tmp" 2>/dev/null \
+           && mv -f "$tmp" "$dst" 2>/dev/null; then
+            :
+        else
+            rm -f "$tmp" 2>/dev/null
+            warn "落地失败: $rel"
+            rc=1
+        fi
+    done
+    return $rc
+}
+
 # ---------- 客户端文件 (V-79) ----------
 # `VERSION` 是 src/ 全部文件的内容哈希, 其中包含 src/client/*。所以
 # "哈希里有的文件" 必须能随热更新落地 —— 否则客户端侧的修复永远送不到
@@ -327,6 +373,11 @@ rsync_files() {
 
     # 客户端文件 (哈希里有, 就必须能落地)
     sync_client || return 1
+
+    # 无交互预设安装的根分发文件 (不在 src/ 下, 上面的 cp 覆盖不到) —— 缺了
+    # 同样算这次更新不完整, 由调用方回滚。
+    dist_root_sync "$SRV_ROOT" \
+        || { warn "无交互预设安装文件落地失败, 已中止本次更新"; return 1; }
 
     # kctl.sh (V-00): 它不在 src/ 下, 上面的 cp 一个都覆盖不到 —— 必须单独原子
     # 落地。**失败只 warn**: kctl 是可选通道, 不能因为它让整次热更新回滚;
@@ -422,6 +473,14 @@ backup_scripts() {
         cp -f "$SRV_ROOT/$KCTL_FILE" "$b/$KCTL_FILE" 2>/dev/null \
             || ewarn "备份 $KCTL_FILE 失败 (回滚时它将保持更新后的版本)"
     fi
+    # 无交互预设安装的根分发文件同样不在 src/ 下; 同 kctl, 备份失败不计入
+    # rc (不能因为它挡住面板更新), 回滚时备份里有的才还原。
+    for f in "${DIST_ROOT_FILES[@]}"; do
+        [[ -f "$SRV_ROOT/$f" ]] || continue
+        mkdir -p "$b/$(dirname "$f")" 2>/dev/null
+        cp -f "$SRV_ROOT/$f" "$b/$(dirname "$f")/" 2>/dev/null \
+            || ewarn "备份 $f 失败 (回滚时它将保持更新后的版本)"
+    done
     # 客户端文件 (只有装过客户端的机器才有; 与 sync_client 的落点一一对应)
     if [[ -f /usr/local/bin/sb-client ]]; then
         cp -f /usr/local/bin/sb-client "$b/sb-client" 2>/dev/null || { ewarn "备份 sb-client 失败"; rc=1; }
@@ -445,7 +504,7 @@ backup_scripts() {
 }
 
 restore_scripts() {
-    local b="$1" rc=0 f
+    local b="$1" rc=0 f m
     [[ -n "$b" && -d "$b" ]] || return 1
     [[ -n "${SRV_ROOT:-}" && -d "$SRV_ROOT/conf" ]] || return 1
     # 顺序有讲究, 先清理再还原:
@@ -482,6 +541,16 @@ restore_scripts() {
         kctl_land "$b/$KCTL_FILE" "$SRV_ROOT" >/dev/null 2>&1 \
             || ewarn "还原 $KCTL_FILE 失败 (旧版本可直接用: $b/$KCTL_FILE)"
     fi
+    # 无交互预设安装的根分发文件跟着回滚 (更新前没有的就不动, 避免删掉新装的
+    # 能力入口 —— 与 kctl 的取舍一致)。
+    for f in "${DIST_ROOT_FILES[@]}"; do
+        [[ -f "$b/$f" ]] || continue
+        mkdir -p "$SRV_ROOT/$(dirname "$f")" 2>/dev/null
+        case "$f" in *.sh) m=0755 ;; *) m=0644 ;; esac
+        cp -f "$b/$f" "$SRV_ROOT/$f" 2>/dev/null \
+            || { ewarn "还原 $f 失败"; continue; }
+        chmod "$m" "$SRV_ROOT/$f" 2>/dev/null || true
+    done
     # 客户端文件同样回滚
     if [[ -f "$b/sb-client" ]]; then
         put_atomic "$b/sb-client" /usr/local/bin/sb-client \
@@ -504,6 +573,13 @@ restore_scripts() {
 scripts_sane() {
     local f p
     for f in "$SRV_ROOT"/sing-box.sh "$SRV_ROOT"/conf/*.sh; do
+        [[ -f "$f" ]] || continue
+        bash -n "$f" 2>/dev/null || return 1
+    done
+    # 无交互预设安装的根脚本也在 dist_root_sync 的落地范围里
+    for f in "$SRV_ROOT/install-preset.sh" \
+             "$SRV_ROOT/tools/check_preset_install.sh" \
+             "$SRV_ROOT/tools/check_preset_cli.sh"; do
         [[ -f "$f" ]] || continue
         bash -n "$f" 2>/dev/null || return 1
     done
@@ -583,6 +659,9 @@ do_server() {
     # 首次安装: 仓库根的 kctl.sh (V-00)。失败只 warn —— 不能因为一个可选通道
     # 让整套安装失败; 它也不在 src/ 下, 上面的 cp 覆盖不到。
     kctl_sync "$SRV_ROOT" || true
+    # 无交互预设安装产物: 同样不在 src/ 下, 新装必须落到安装根 (缺了就等于
+    # 重装后 install-preset.sh 不存在)。这是配置分发的一部分, 失败就停。
+    dist_root_sync "$SRV_ROOT" || die "无交互预设安装文件复制失败"
     ok "项目文件"
     if [[ ! -x "$SRV_ROOT/sing-box" ]]; then
         info "正在安装 Sing-box 内核..."
