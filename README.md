@@ -48,6 +48,23 @@ bash <(curl -Ls https://github.com/mi1314cat/sing-box-core/raw/refs/heads/main/i
 按编号菜单操作。已装机器先显示状态再进面板（输入 `u` 可热更新）。
 也可显式：`install.sh server|client` 或 `install.sh update`。
 
+### 无交互预设安装
+
+装好之后，可以用 `install-preset.sh` 不经过问答一次装好一整套节点（PCC 也走这个入口）：
+
+```bash
+cd /root/catmi/sing-box
+bash ./install-preset.sh --list-profiles                 # 看有哪些档、各装哪几档
+bash ./install-preset.sh --profile recommended --dry-run # 只打印计划，不建不改不重启
+bash ./install-preset.sh --profile recommended --json    # 真正安装，stdout 只出一个 JSON 回执
+```
+
+- 档位：`minimal`（1 档直连 REALITY）、`recommended`（默认，4 档：REALITY + CDN 回源 + Hysteria2 + AnyTLS 自签）、`full`（全协议 8 档）；组合写在 `presets/profiles.conf`，自定义档名也能让脚本校验。
+- `--list-profiles` 列出各档组合与条数后退出，不建任何东西；`--dry-run` 不写文件、不重启；`--json` 的人类日志走 stderr，stdout 是可被 `jq` 解析的单行信封。
+- `-f FILE` 用额外默认值文件覆盖 `presets/defaults.conf`（命令行参数优先级最高）；`--cdn off|argo|nginx` 只给能挂 CDN 的档加回源形态，`nginx` 还需 `--domain` 和真证书（`SB_ARG_CERT_FILE` / `SB_ARG_KEY_FILE`，否则退 6），`argo` 不起隧道、只回报 upstream。
+- `--profile` 与 `--preset`/`--port`/`--proto` 互斥；组合里缺证书的档会进回执 `skipped[]` 并说明原因，不算整单失败。
+- 面板入口：主菜单 **11. 按预设安装**（档位留空 = `recommended`，`q` 取消）。
+
 ---
 
 ## 快速上手

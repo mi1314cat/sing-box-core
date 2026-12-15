@@ -147,6 +147,23 @@ sys_info() {
     ss -tlnp 2>/dev/null | awk 'NR>1 {print $4}' | grep -oE "[0-9]+$" | sort -un | tr '\n' ' '; echo
 }
 
+# ---- 按预设安装 (install-preset.sh · profile 一整套) ----
+preset_install_menu() {
+    local ips="$SELF_DIR/install-preset.sh" p
+    if [[ ! -f "$ips" ]]; then
+        print_warn "找不到 $ips（请重跑 install.sh 把分发文件落到安装根）"
+        return 0
+    fi
+    read -r -p "档位（回车=recommended；q=取消；可用档位见 --list-profiles）: " p || return 0
+    case "$p" in
+        q|Q) return 0 ;;
+        "")  p=recommended ;;
+    esac
+    bash "$ips" --profile "$p" </dev/null
+    local rc=$?
+    (( rc == 0 )) || print_warn "install-preset 退出码 $rc"
+}
+
 # ---- 主菜单 ----
 show_menu() {
     local version_line status_text
@@ -173,15 +190,16 @@ ${GREEN}7.${RESET} 查看日志
 ${GREEN}8.${RESET} 列出全部配置文件
 ${GREEN}9.${RESET} 客户端产物 / JSON·YAML·分享链接 (查看/复制)
 ${GREEN}10.${RESET} CDN / Nginx 前置 (生成 nginx 配置 / 证书检测)
+${GREEN}11.${RESET} 按预设安装 (install-preset · profile 一整套)
 ${GREEN}0.${RESET} 退出
 ----------------------
 sing-box 服务状态: $([[ "$status_text" == "active" ]] && echo -e "${GREEN}运行中${RESET}" || echo -e "${RED}未运行${RESET}")
 内核版本: ${GREEN}$version_line${RESET}
 节点数:   ${GREEN}$(ls "$SB_CONFIG_DIR"/*.json 2>/dev/null | grep -v 'config/00-' | grep -cv '^-')${RESET}
 ----------------------"
-    # 菜单有 1-10 共 10 项, 原来写 [0-9] 会让人以为选不了 10 ——
+    # 菜单有 1-11 共 11 项, 原来写 [0-9] 会让人以为选不了 10 ——
     # 而 10 恰好是 CDN/Nginx 前置, 也就是用户最早找不到的那个菜单。
-    read -r -p "请输入选项 [0-10]: " choice || { clear; exit 0; }
+    read -r -p "请输入选项 [0-11]: " choice || { clear; exit 0; }
     case "$choice" in
         1)  core_menu ;;
         2)  add_node_menu ;;
@@ -193,6 +211,7 @@ sing-box 服务状态: $([[ "$status_text" == "active" ]] && echo -e "${GREEN}�
         8)  list_configs ;;
         9)  run_module artifacts.sh ;;
         10) run_module cdn.sh cdn_menu ;;
+        11) preset_install_menu ;;
         0)  clear; exit 0 ;;
         *)  echo -e "${RED}无效选项 $choice${RESET}" ;;
     esac

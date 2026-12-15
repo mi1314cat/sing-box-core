@@ -68,6 +68,9 @@ SRC_DIR=${SRC_DIR:-$SRV_ROOT/src-upstream}     # 源码缓存（git 工作树）
 | `src/client/client.sh` | `/usr/local/bin/sb-client` |
 | `src/client/to_sb.py`、`sub_server.py` | `$CLI_ROOT/share-state/{to_sb,sub_server}.py` |
 | `kctl.sh`（仓库根） | `$SRV_ROOT/kctl.sh`（服务端）/ `$CLI_ROOT/kctl.sh`（客户端侧由 PCC 分发） |
+| `install-preset.sh`（仓库根） | `$SRV_ROOT/install-preset.sh` —— 无交互按预设/`--profile` 安装入口，面板主菜单 11 也调它 |
+| `presets/*.conf`（`defaults.conf`、`profiles.conf`） | `$SRV_ROOT/presets/` —— 默认值与 `--profile` 三档组合（`DIST_ROOT_FILES`，安装/更新/回滚同一份清单） |
+| `tools/check_preset_install.sh`、`tools/check_preset_cli.sh` | `$SRV_ROOT/tools/` —— 预设安装/CLI 自测；随安装器落地，不是 `src/` 的一部分 |
 | `VERSION` | `$SRV_ROOT/VERSION` —— **最后写**，原子 rename + 回读校验 |
 
 推论（写代码/文档时必须遵守）：
@@ -126,7 +129,9 @@ $SRV_ROOT/sing-box -D $SRV_ROOT -C $SRV_ROOT/config run
 
 | 手段 | 命令 | 能查出什么 |
 |---|---|---|
-| 分享链接回归 | `bash tools/check_share_links.sh` | 在 `/tmp` 沙箱里用真实 `conf/*.sh` 生成 hy2/vmess 节点并断言链接格式（obfs、alpn、security、mport 字符串化…），再扫 `$SB_OUT_DIR` 的旧产物。退出码 `0`/`1`。**这是唯一带断言的可重复检查** |
+| 分享链接回归 | `bash tools/check_share_links.sh` | 在 `/tmp` 沙箱里用真实 `conf/*.sh` 生成 hy2/vmess 节点并断言链接格式（obfs、alpn、security、mport 字符串化…），再扫 `$SB_OUT_DIR` 的旧产物。退出码 `0`/`1`。**沙箱内带断言的回归** |
+| 预设安装契约 | `bash tools/check_preset_install.sh --root DIR [--cert-dir DIR]` | `install-preset.sh` 契约 §8/§9.4/§10.5：`--profile` 一整套（⑬–⑰）、幂等等；⑩⑪ 需可信证书目录，否则 SKIP；只清理自己建的 tag |
+| 预设 CLI 回归 | `bash tools/check_preset_cli.sh [--root DIR] [--no-kernel]` | 内核解析器 ↔ `schema.presets` 逐条对照 + 真机 `create` 回路 |
 | 语法 | `bash -n kctl.sh install.sh src/sing-box.sh src/conf/*.sh src/client/client.sh` | 拼接错误、未闭合引号。安装器落地前也会对 kctl 跑同样的 `bash -n` |
 | 配置合法性 | `sing-box check -D <root> -C <root>/config` | 字段拼错、证书路径不存在、DNS/route 引用缺失 |
 | 接口契约 | `SINGBOX_ROOT=/tmp/fake ./kctl.sh <cmd> --json; echo $?` | JSON 结构、`ok/code` 与退出码是否如文档所述 |
