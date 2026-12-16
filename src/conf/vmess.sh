@@ -17,7 +17,42 @@ extract_cert_domain() {
     echo "$dom"
 }
 
-ask_tls() { # 输出: CERT_MODE|cert_file|key_file|cert_domain|trusted(0|1) 到 stdout
+ask_cert() { # 输出: CERT_MODE|cert_file|key_file|cert_domain 到 stdout
+    # ---- 非交互层 (SB_ARG_CERT) ----
+    # kctl server node create --params 用: 有值就直接定证书方案, 不打印菜单、
+    # 不读 stdin。值域与 schema 的 cert 枚举同源: none|self|real|reality。
+    if sb_arg CERT >/dev/null; then
+        local _m _dom _sd _cf _kf
+        _m=$(sb_arg CERT); _dom=$(sb_arg DOMAIN || true)
+        case "$_m" in
+            none)
+                echo "none|||" ;;
+            reality)
+                echo "reality|||${_dom:-}" ;;
+            self)
+                _sd="${_dom:-$(random_domain)}"
+                [[ -n "$_sd" ]] || { print_error "无法生成自签域名"; return 1; }
+                mkdir -p "$CERT_DIR"
+                CERT_FILE="$CERT_DIR/cert-$_sd.crt"; KEY_FILE="$CERT_DIR/key-$_sd.key"
+                if [[ ! -f "$CERT_FILE" ]]; then
+                    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+                        -keyout "$KEY_FILE" -out "$CERT_FILE" -days 3650 \
+                        -subj "/CN=$_sd" -addext "subjectAltName=DNS:$_sd" >/dev/null 2>&1
+                fi
+                [[ -s "$CERT_FILE" && -s "$KEY_FILE" ]] || {
+                    print_error "自签证书生成失败: $CERT_FILE"; return 1; }
+                echo "selfsign|$CERT_FILE|$KEY_FILE|$_sd" ;;
+            real)
+                _cf=$(sb_arg CERT_FILE || true); _kf=$(sb_arg KEY_FILE || true)
+                [[ -f "$_cf" && -f "$_kf" ]] || {
+                    print_error "SB_ARG_CERT=real 需要 SB_ARG_CERT_FILE / SB_ARG_KEY_FILE 指向已存在的文件"
+                    return 1; }
+                echo "real|$_cf|$_kf|${_dom:-$(extract_cert_domain "$_cf")}" ;;
+            *)
+                print_error "SB_ARG_CERT 非法: $_m (none|self|real|reality)"; return 1 ;;
+        esac
+        return 0
+    fi
     # 批量 CDN: 必须真证书 (自签 Cloudflare 不接受; no-TLS 裸 ws 也走不了 CDN)
     if [[ "${SB_BATCH:-}" == "1" && "${SB_BATCH_CDN:-0}" == "1" ]]; then
         if sb_batch_cdn_pick_cert; then
@@ -68,6 +103,9 @@ ask_tls() { # 输出: CERT_MODE|cert_file|key_file|cert_domain|trusted(0|1) 到 
         *) echo "none|||" ;;
     esac
 }
+
+# 兼容既有调用名; 交互与非交互共用 ask_cert 一份实现。
+ask_tls() { ask_cert; }
 
 add_config() {
     print_title "新增 VMess 节点 ($PROTO-NN.json)"
@@ -140,12 +178,14 @@ add_config() {
         . "$SB_OUT_DIR/reality-keys.json" 2>/dev/null || true
         [[ -f "$SB_OUT_DIR/reality-keys.json" ]] && REAL_PRIV=$(jq -r .private_key "$SB_OUT_DIR/reality-keys.json") && REAL_PUB=$(jq -r .public_key "$SB_OUT_DIR/reality-keys.json")
         [[ -z "$REAL_PRIV" ]] && { kp=$("$SB_BIN" generate reality-keypair); REAL_PRIV=$(echo "$kp"|grep -oP '^PrivateKey: \K.*'); REAL_PUB=$(echo "$kp"|grep -oP '^PublicKey: \K.*'); echo "{\"private_key\":\"$REAL_PRIV\",\"public_key\":\"$REAL_PUB\"}"|jq .>"$SB_OUT_DIR/reality-keys.json"; }
-        local rnd; rnd=$(reality_random_domain)
+        local rnd; rnd="${CERT_DOMAIN:-}"; [[ -n "$rnd" ]] || rnd=$(reality_random_domain)
         local sid; sid=$(openssl rand -hex 8)
     fi
     local sid="${sid:-}"  # 保证 PYGEN 位置参数在非 reality 模式下也定义为空
 
     local idx file tag json
+    # 节点名前缀: 必须在 tag 拼进 base 之前拿到 (否则前缀落不进配置 tag)
+    sb_ask_server_name_hook
     idx=$(get_next_index "$PROTO"); file="$SB_CONFIG_DIR/$PROTO-$idx.json"; tag="${PROTO}${idx}"
     # 名字体现传输方式: ask_tls 决定 reality / selfsign / real / none
     case "${CERT_MODE:-none}" in
@@ -160,7 +200,7 @@ add_config() {
     # (vless/trojan/hysteria2/tuic 都是"先算 tag, 后拼 base", 只有这里反了 ——
     #  症状是 CDN/ECH 节点的形态后缀写不进去, 名字停在 vmess01 看不出形态。)
     sb_resolve_tag "${SB_TAG_FORM:-plain}"
-    tag="$tag$(tag_form_suffix "${SB_TAG_FORM:-plain}" "$SB_TAG_EXTRA")"
+    tag=$(sb_tag_prefixed "$tag$(tag_form_suffix "${SB_TAG_FORM:-plain}" "$SB_TAG_EXTRA")")
 
     base=$(cat <<EOF
 {
@@ -364,6 +404,7 @@ delete_config() {
     local idx file tag
     idx=$(printf "%02d" "$num"); file="$SB_CONFIG_DIR/$PROTO-$idx.json"; tag="${PROTO}${idx}"
     [[ -f "$file" ]] || { print_error "编号不存在"; return 1; }
+    tag=$(jq -r '.inbounds[0].tag // empty' "$file" 2>/dev/null); [[ -n "$tag" ]] || tag="${PROTO}${idx}"
     # 先取端口再删文件 —— 文件没了就再也证明不了这个端口属于本节点。
     # 交给 close_node_port 按"归属已确认"的口径关闭, 它只认 .fw-ports 登记过的
     # 端口, 且 sshd 在听的 / 系统常用端口一律不碰。

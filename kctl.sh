@@ -211,28 +211,41 @@ cmd_capabilities() {
   # server.node.create 的运行时支持度: 内核二进制 + 协议模块都要在 (缺一个就
   # 只能报 supported=false, 否则调用方会拿到一个必然失败的命令)。
   # protocols 逐个按"该协议模块真的在本机"筛 —— 只报装得出来、也真的建过的协议。
-  local cr="false" crr="未安装服务端组件" crp="[]" _bin _mod _p _pv=""
+  local cr="false" crr="未安装服务端组件" crp="[]" _bin _mod _p _pv="" _lib=""
+  # 协议模块真源清单: 必须与 _node_conf_dir 的门槛一致 (同目录下同时有
+  # <proto>.sh 与 lib.sh)。schema/create 都只报这份清单里的协议。
+  local _pymissing=""
+  command -v python3 >/dev/null 2>&1 || _pymissing="缺少 python3 依赖"
+  if [[ "$srv" == "true" ]]; then
+    for _p in "${CREATE_PROTOS[@]}"; do
+      local _d
+      for _d in "$ROOT/conf" "$ROOT/src/conf"; do
+        if [[ -f "$_d/$_p.sh" && -f "$_d/lib.sh" ]]; then
+          _pv="$_pv${_pv:+,}\"$_p\""; break
+        fi
+      done
+    done
+  fi
   if [[ "$srv" == "true" ]]; then
     crr="未安装 sing-box 内核或协议模块"
     _bin="$(bin_path)" || _bin="$ROOT/sing-box"
-    for _p in "${CREATE_PROTOS[@]}"; do
-      _mod="$ROOT/conf/$_p.sh"; [[ -f "$_mod" ]] || _mod="$ROOT/src/conf/$_p.sh"
-      if [[ -f "$_mod" ]]; then _pv="$_pv${_pv:+,}\"$_p\""; fi
-    done
-    _mod="$ROOT/conf/vless.sh"; [[ -f "$_mod" ]] || _mod="$ROOT/src/conf/vless.sh"
-    if [[ -x "$_bin" && -f "$_mod" ]]; then
-      cr="true"; crr=""; crp="[$_pv]"
-      # 缺某个协议模块时 protocols 会短一截, 但 supported 仍为 true(vless 在就行);
-      # 少了谁由 tc 复核时对照模块文件即可看出, 这里不额外编造 reason。
+    if [[ ! -x "$_bin" ]]; then crr="未找到可执行的 sing-box 内核二进制"
+    elif [[ -z "$_pv" ]]; then crr="未找到协议模块或参数层 lib.sh"
+    elif [[ ! -d "$ROOT/config" ]]; then crr="未安装服务端组件（缺少 config/）"
+    elif ! command -v jq >/dev/null 2>&1; then crr="缺少 jq 依赖"
+    elif [[ -n "$_pymissing" ]]; then crr="$_pymissing"
+    else cr="true"; crr=""; crp="[$_pv]"
     fi
   fi
-  # server.node.schema 只读脚本里的守卫表: 不需要内核二进制、不需要 root。
-  local sc="false" scr="未安装服务端组件" _lib
+  # server.node.schema 只读脚本里的守卫表: 不需要内核二进制、不需要 root,
+  # 但需要协议模块 + lib.sh + python3 (与 schema 实现一致)。
+  local sc="false" scr="未安装服务端组件" scp="[]"
   if [[ "$srv" == "true" ]]; then
     scr="未找到协议模块或参数层 lib.sh"
-    _mod="$ROOT/conf/vless.sh"; [[ -f "$_mod" ]] || _mod="$ROOT/src/conf/vless.sh"
-    _lib="$ROOT/conf/lib.sh";   [[ -f "$_lib" ]] || _lib="$ROOT/src/conf/lib.sh"
-    if [[ -f "$_mod" && -f "$_lib" ]]; then sc="true"; scr=""; fi
+    if [[ -z "$_pv" ]]; then
+      :
+    elif [[ -n "$_pymissing" ]]; then scr="$_pymissing"
+    else sc="true"; scr=""; scp="[$_pv]"; fi
   fi
   # server.node.remove: 需要服务端组件 + config/ + 可执行内核 + lib.sh
   # (清理逻辑在 lib.sh 的 sb_delete_node_by_tag; 没有 lib 就删不干净 —— 那种
@@ -245,8 +258,14 @@ cmd_capabilities() {
       _bin="$(bin_path)" || _bin="$ROOT/sing-box"
       if [[ -x "$_bin" ]]; then
         _lib="$ROOT/conf/lib.sh"; [[ -f "$_lib" ]] || _lib="$ROOT/src/conf/lib.sh"
-        if [[ -f "$_lib" ]]; then rmok="true"; rmrr=""
-        else rmrr="未找到参数层 lib.sh（清理逻辑 sb_delete_node_by_tag 在里面）"; fi
+        if [[ ! -f "$_lib" ]]; then
+          rmrr="未找到参数层 lib.sh（清理逻辑 sb_delete_node_by_tag 在里面）"
+        elif ! command -v jq >/dev/null 2>&1; then rmrr="缺少 jq 依赖"
+        elif [[ -n "$_pymissing" ]]; then rmrr="$_pymissing"
+        elif ! command -v ss >/dev/null 2>&1; then
+          rmrr="缺少 ss 依赖（删除后无法验证端口已关闭）"
+        else rmok="true"; rmrr=""
+        fi
       fi
     fi
   fi
@@ -284,13 +303,14 @@ cmd_capabilities() {
     fi
   fi
   emit "$(python3 - "$role" "$imp" "$list" "$rem" "$srv" "$SCHEMA" "$CLIENT_ROOT_DIR" \
-            "$cr" "$crr" "$crp" "$vok" "$vrr" "$eok" "$err" "$upok" "$uprr" "$sc" "$scr" \
+            "$cr" "$crr" "$crp" "$scp" "$vok" "$vrr" "$eok" "$err" "$upok" "$uprr" "$sc" "$scr" \
             "$rmok" "$rmrr" "$stok" "$strr" <<'PY'
 import json, sys
-(role, imp, lst, rem, srv, schema, croot, cr, crr, crp,
- vok, vrr, eok, err, upok, uprr, sc, scr, rmok, rmrr, stok, strr) = sys.argv[1:23]
+(role, imp, lst, rem, srv, schema, croot, cr, crr, crp, scp,
+ vok, vrr, eok, err, upok, uprr, sc, scr, rmok, rmrr, stok, strr) = sys.argv[1:24]
 b = (lambda s: s == "true")
 crp = json.loads(crp) if crp else []
+scp = json.loads(scp) if scp else []
 print(json.dumps({
   "schema": int(schema),
   "role": role,
@@ -346,7 +366,7 @@ print(json.dumps({
     "server.node.schema": {"supported": b(sc), "since": 2,
                            "readonly": True, "side_effects": False, "root_required": False,
                            "argv": ["--proto", "--json"] if b(sc) else [],
-                           "protocols": crp,
+                           "protocols": scp,
                            "field_keys": "fields[].name, 未知 key 一律拒绝",
                            "reason": None if b(sc) else scr},
     "server.node.create.params": {"supported": b(cr), "since": 2,
@@ -2361,6 +2381,9 @@ SPECS = {
     "vless": dict(label="VLESS", cert=True, cert_default="reality", access=True,
                   transport=True, flow=True, mux=True, fragment=True, ech=True,
                   utls=True, generated=["uuid"]),
+    "vmess": dict(label="VMess", cert=True, cert_default="none", access=True,
+                  transport=True, flow=False, mux=True, fragment=True, ech=True,
+                  utls=True, generated=["uuid"]),
     "trojan": dict(label="Trojan", cert=True, cert_default="reality", access=True,
                    transport=True, flow=False, mux=True, fragment=True, ech=True,
                    utls=True, generated=["password"]),
@@ -2380,6 +2403,21 @@ SPECS = {
                    transport=False, flow=False, mux=False, fragment=False, ech=True,
                    utls=True, generated=["password"],
                    extra=["padding", "idle_check", "idle_timeout", "min_idle"]),
+    # 以下 4 个协议与 reality 原先是"终端专用": 协议模块一直存在, 但没有
+    # SB_ARG_* 非交互入口 / schema。本轮补齐后它们与上面 6 个共用同一份
+    # SB_PRESETS + 协议模块提问层 (见各模块的 sb_arg 守卫)。
+    "shadowtls": dict(label="ShadowTLS v3", cert=False, cert_default=None, access=False,
+                      transport=False, flow=False, mux=False, fragment=False,
+                      ech=False, utls=True, generated=["password"]),
+    "naive": dict(label="NaiveProxy", cert=True, cert_default="self", access=False,
+                  transport=False, flow=False, mux=False, fragment=False,
+                  ech=False, utls=False, generated=["username", "password"]),
+    "snell": dict(label="Snell", cert=False, cert_default=None, access=False,
+                  transport=False, flow=False, mux=False, fragment=False,
+                  ech=False, utls=False, generated=["psk"]),
+    "reality": dict(label="Reality (VLESS)", cert=False, cert_default=None, access=False,
+                    transport=False, flow=False, mux=False, fragment=False,
+                    ech=False, utls=True, generated=["uuid", "reality_keypair"]),
 }
 if set(SPECS) != set(PROTOS):
     die("协议清单与 SPECS 不一致: CREATE_PROTOS=%s / SPECS=%s"
@@ -2409,11 +2447,11 @@ def cert_values():
     """该协议 ask_cert 里真正接受的证书档位 —— 从模块的 case 分支现读。"""
     body = func_body("ask_cert", mod())
     out = []
-    for tok in re.findall(r"(?m)^\s*(reality|self|real)\s*\)", body):
+    for tok in re.findall(r"(?m)^\s*(reality|self|real|none)\s*\)", body):
         if tok not in out:
             out.append(tok)
     if not out:
-        die("%s.sh 的 ask_cert 里找不到 reality/self/real 分支（证书枚举必须从真源生成）"
+        die("%s.sh 的 ask_cert 里找不到 reality/self/real/none 分支（证书枚举必须从真源生成）"
             % proto)
     return out
 
@@ -2599,9 +2637,10 @@ def build_fields():
         "否则 CONFLICT(4)。范围 1024-65535（1-1023 是特权端口，内核自己也会拒）。",
         min=1024, max=65535)
     fld("server_name", "节点名前缀", "text", None, "basic",
-        "分享链接/节点名里的服务器标识（等价简写 --prefix）。留空=不覆盖内核默认"
-        "（非交互建出来的名字就是节点 tag 本身）；给了值才会在节点名前加这个标识。"
-        "只允许字母/数字/._-。不落盘 share-state，不会改掉面板里已有的机器名。")
+        "服务器标识（等价简写 --prefix）。它**真的写进节点 tag**：实际 tag ="
+        "<前缀>-<内核原名>（前缀按同一 slug 规则转成 ASCII）；分享链接 # 片段显示为"
+        "「<前缀> <内核原名>」。留空=不加前缀（非交互建出来的 tag 就是内核原名）。"
+        "只允许字母/数字/._-。不落盘 share-state，不会改掉面板/已有节点的机器名。")
     fld("server_addr", "对外地址", "text", "auto", "basic",
         "客户端产物里写哪个地址（等价简写 --server-addr）。auto=本机 IPv4、没有就查一次公网；"
         "也可以直接给 IPv4/IPv6 字面量。")
@@ -2623,10 +2662,14 @@ def build_fields():
                     "TUIC 没有 Reality 选项。",
             "anytls": "reality=AnyTLS+Reality（免证书，仅 sing-box 客户端可用，不产 mihomo YAML）；"
                       "self=现场自签（pin）；real=复用已有真证书（必须同时给 cert_file/key_file）。",
+            "vmess": "none=不启用 TLS（裸 ws/grpc 等，只能直连）；reality=Reality（免证书）；"
+                     "self=现场自签（客户端需 insecure/pin）；real=复用已有真证书（必须同时给 cert_file/key_file）。",
+            "naive": "self=现场自签（200 天，客户端信任内嵌证书）；real=复用已有真证书"
+                     "（必须同时给 cert_file/key_file）。NaiveProxy 没有无 TLS / Reality 选项。",
         }[proto]
         fld("cert", "证书模式", "enum", SP["cert_default"], "security", _cert_help,
             values=CERT_VALUES)
-    if proto != "shadowsocks":
+    if SP["cert"]:
         _dom_help = {
             "vless": "reality 时=握手目标站点（必须真实可解析，留空内核从域名池现取并回落 www.oracle.com 一类真实站点）；"
                      "self 时=自签 CN/SAN（留空随机域名）；real 时=覆盖从证书里解析出的 SNI。",
@@ -2636,6 +2679,9 @@ def build_fields():
             "tuic": "self 时=自签证书的 CN/SAN（留空随机域名）；real 时=覆盖从证书里解析出的 SNI。",
             "anytls": "reality 时=握手目标站点（必须真实可解析）；self 时=自签 CN/SAN（留空随机域名）；"
                       "real 时=覆盖从证书里解析出的 SNI。",
+            "vmess": "reality 时=握手目标站点（必须真实可解析）；self 时=自签 CN/SAN（留空随机域名）；"
+                     "real 时=覆盖从证书里解析出的 SNI；none 时忽略。",
+            "naive": "self 时=自签证书的 CN/SAN（留空随机域名）；real 时=覆盖从证书里解析出的 SNI。",
         }[proto]
         fld("domain", "域名 / 证书名", "domain", None, "security", _dom_help)
     if SP["cert"]:
@@ -2732,6 +2778,42 @@ def build_fields():
         fld("min_idle", "最少保留空闲会话数", "int", None, "advanced",
             "客户端产物字段 min_idle_session。留空/0 = 不写, 用 sing-box 默认 0。",
             min=0, max=86400, advanced=True)
+    if proto == "snell":
+        fld("version", "Snell 协议版本", "enum", "5", "basic",
+            "服务端 version。5=默认（支持 obfs_mode: http；客户端产物 version=4，"
+            "线上格式与 v4 相同）；6=需 PSK >= 12 字节（客户端 version=6，mihomo 需 >= 1.19.34）。",
+            values=["5", "6"])
+        fld("psk", "PSK 预共享密钥", "text", None, "security",
+            "留空=内核随机生成 24 位；v6 要求 12-255 字节。**密钥不回显**。", secret=True)
+        fld("obfs_mode", "obfs 混淆", "enum", "none", "advanced",
+            "v5 专属：none / http（伪装成 HTTP 流量）。v6 忽略该字段。",
+            values=["none", "http"], show_if={"version": ["5"]}, advanced=True)
+        fld("obfs_host", "obfs Host 头", "text", "bing.com", "advanced",
+            "v5 + obfs_mode=http 时客户端发送的 Host 头（服务端不校验）。",
+            show_if={"version": ["5"], "obfs_mode": ["http"]}, advanced=True)
+        fld("mode", "v6 流量整形 mode", "enum", "default", "advanced",
+            "v6 专属：default / unshaped / unsafe-raw。v5 忽略该字段。",
+            values=["default", "unshaped", "unsafe-raw"],
+            show_if={"version": ["6"]}, advanced=True)
+        fld("reuse", "客户端启用连接复用 (reuse)", "bool", False, "advanced",
+            "true=客户端 outbound 写 reuse: true（仅影响客户端产物）。", advanced=True)
+    if proto == "shadowtls":
+        fld("domain", "伪装目标域名 (handshake)", "domain", None, "security",
+            "ShadowTLS v3 的 handshake server / SNI。留空=内核从 domains.sh 随机取一个"
+            "真实可解析站点（拉取失败回退 www.oracle.com）。")
+    if proto == "reality":
+        fld("dest", "Reality 握手目标 (dest)", "domain", None, "security",
+            "Reality 的 handshake server / 客户端 SNI，必须是真实可解析的站点。"
+            "留空=内核从 domains.sh 随机取一个（拉取失败回退 www.oracle.com）。")
+        fld("dest_port", "Reality 握手端口", "int", 443, "security",
+            "handshake server_port，默认 443，范围 1-65535。", min=1, max=65535)
+        fld("transport", "Reality 传输", "enum", "vision", "transport",
+            "vision=裸 TCP + XTLS Vision（默认，服务端 users[].flow=xtls-rprx-vision）；"
+            "grpc=HTTP/2 gRPC；http=HTTP/2。",
+            values=["vision", "grpc", "http"])
+        fld("tr_svc", "gRPC service_name", "text", "grpcSvc", "transport",
+            "transport=grpc 时的 service_name；其它传输忽略。",
+            show_if={"transport": ["grpc"]})
     _listen_extra = ""
     if proto in ("hysteria2", "tuic"):
         _listen_extra = (" 该协议是 QUIC/UDP：落盘时会把 :: 展开成具体 IPv6 + 0.0.0.0"
@@ -3076,8 +3158,9 @@ cmd_server_node_schema() {
   emit "$out" "ok"
 }
 
-CREATE_PROTOS=(vless trojan shadowsocks hysteria2 tuic anytls)
-# 顺序就是能力表与报错里的顺序; vless 必须留在第 0 位(PCC 用 ${CREATE_PROTOS[0]} 兜底)。
+# 11 个协议模块全量 (与 src/conf 和终端菜单一致, 顺序对齐 PCC 项目清单的
+# roles.server.protocols); vless 必须留在第 0 位(PCC 用 ${CREATE_PROTOS[0]} 兜底)。
+CREATE_PROTOS=(vless vmess trojan shadowsocks hysteria2 tuic anytls shadowtls naive snell reality)
 CREATE_TIMEOUT=120
 
 _create_port_busy() {  # $1=port -> 0 表示已被本机监听或被已有节点占用
@@ -3428,7 +3511,7 @@ cmd_server_node_create() {
   printf '%s\n' ${used[@]+"${used[@]}"} >"$_usedf"
   printf '%s\n' ${overridden[@]+"${overridden[@]}"} >"$_overf"
   local receipt; receipt="$(python3 - "$proto" "$tag" "$port_out" "$cfg" "$_eff" "$_usedf" "$_overf" "$_givenf" "$order_s" "$secret_s" "$preset_id" "$preset_expected" <<'PY'
-import json, os, sys
+import json, os, re, socket, sys
 proto, tag, port, cfg, efff, usedf, overf, givenf, order_s, secret_s = sys.argv[1:11]
 preset_id = sys.argv[11] or ""
 try:
@@ -3524,6 +3607,24 @@ try:
             eff["padding"] = pad or None
         else:
             eff["padding"] = None
+    if proto == "shadowtls":
+        _hs = ib.get("handshake") if isinstance(ib.get("handshake"), dict) else {}
+        if _hs.get("server"):
+            eff["domain"] = _hs["server"]
+    if proto == "reality":
+        # reality 的握手目标/端口在 tls.reality.handshake 里;
+        # 传输类型 vision = 裸 TCP (配置里没有 transport 字段)。
+        eff["dest"] = tls.get("server_name") or eff.get("dest")
+        _r = tls.get("reality") if isinstance(tls.get("reality"), dict) else {}
+        _rh = _r.get("handshake") if isinstance(_r.get("handshake"), dict) else {}
+        if _rh.get("server_port"):
+            eff["dest_port"] = int(_rh["server_port"])
+        eff["transport"] = tr.get("type") or "vision"
+    if proto == "snell":
+        if ib.get("version") is not None:
+            eff["version"] = str(ib.get("version"))
+        eff["obfs_mode"] = ib.get("obfs_mode") or "none"
+        eff["mode"] = ib.get("mode") or "default"
     # 接入方式只能"反推": 直连也可能监听 0.0.0.0, 所以有请求值/预置时才校正。
     # 预置覆盖 access_mode 时上面写的是空值，这里按端口+证书证据补回来。
     if eff.get("access_mode") in ("cdn", "cdn-nginx") or \
@@ -3552,6 +3653,13 @@ try:
             eff["up_mbps"] = po["up_mbps"]      # 客户端侧值(与服务端对调, 见 hysteria2.sh 注释)
         if po.get("down_mbps") is not None:
             eff["down_mbps"] = po["down_mbps"]
+        if proto == "naive":
+            _sn = ptls.get("server_name")
+            if isinstance(_sn, str) and _sn:
+                eff["domain"] = _sn
+        if proto == "snell":
+            eff["obfs_host"] = po.get("obfs_host") or "bing.com"
+            eff["reuse"] = bool(po.get("reuse"))
         sp = po.get("server_ports")
         if isinstance(sp, list) and sp:
             eff["hop"] = str(sp[0]).replace(":", "-")
@@ -3574,6 +3682,14 @@ except Exception:
 # warnings: 只在**调用方明确要求过**的字段上比对"请求值 vs 落盘值"。
 # 基线默认值不产生告警 —— 否则每个节点都会挂着一条与用户无关的噪音。
 warn = []
+# K-06: server_name 必须真的作用到节点 tag（不再只是分享链接的显示名）。
+if req.get("server_name"):
+    _sn = str(req["server_name"])
+    _tp = re.sub(r"[^A-Za-z0-9._-]+", "-", _sn).strip("-")[:32]
+    if not _tp:
+        _tp = re.sub(r"[^A-Za-z0-9._-]+", "-", socket.gethostname().split(".")[0]).strip("-")[:32] or "server"
+    if not tag.startswith(_tp + "-"):
+        warn.append("server_name 未落到节点 tag: 期望前缀 %s-, 实际 tag %s" % (_tp, tag))
 # 预置（D3）: 请求了就必须真的落到产物上。只比对调用方**没显式给**的键
 # （显式字段本来就优先于预置）。padding 不比对: 预置的 "explicit" 会被
 # 内核改写成等价的方案正文，两者语义相同。

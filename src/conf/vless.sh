@@ -235,7 +235,7 @@ add_config() {
     # 注意这行必须在上面的 if **外面**: Reality 节点不走 ECH, 但名字里的
     # -REALITY 一样要保留。
     sb_resolve_tag "${SB_TAG_FORM:-plain}"
-    tag="$tag$(tag_form_suffix "${SB_TAG_FORM:-plain}" "$SB_TAG_EXTRA")"
+    tag=$(sb_tag_prefixed "$tag$(tag_form_suffix "${SB_TAG_FORM:-plain}" "$SB_TAG_EXTRA")")
     # 裸 TCP: sing-box 里不存在 "type":"tcp", 必须**整个省略 transport 字段。
     # 整行一起加/去 —— 只在字段之间插逗号会出现 ",," 这种双逗号。
     tr_json=$(sb_transport_json_server "$TR_TYPE" "$TR_PATH" "$TR_SVC" "$TR_HOST")
@@ -381,6 +381,7 @@ delete_config() {
     local idx file tag
     idx=$(printf "%02d" "$num"); file="$SB_CONFIG_DIR/$PROTO-$idx.json"; tag="${PROTO}${idx}"
     [[ -f "$file" ]] || { print_error "编号不存在"; return 1; }
+    tag=$(jq -r '.inbounds[0].tag // empty' "$file" 2>/dev/null); [[ -n "$tag" ]] || tag="${PROTO}${idx}"
     delete_by_tag "$tag"
 }
 

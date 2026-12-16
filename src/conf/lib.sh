@@ -859,6 +859,12 @@ pick_trusted_cert() {
 # 两者不同名, 不能直接拼 $SB_CONFIG_DIR/$tag.json
 sb_config_by_tag() {
     local tag="$1" f base num
+    # 优先按配置里真正的 inbound tag 定位 —— 有服务器前缀 (myserver-vless01-TLS)
+    # 的节点不能靠旧的文件名反推规则猜。
+    for f in "$SB_CONFIG_DIR"/*.json; do
+        [[ -f "$f" ]] || continue
+        [[ "$(jq -r '.inbounds[0].tag // empty' "$f" 2>/dev/null)" == "$tag" ]] && { echo "$f"; return 0; }
+    done
     # tag 形如 vless03-TLS / hysteria201-TLS / shadowtls02-TLS
     # 协议名本身含数字(hysteria2), 所以末尾两位数字才是编号:
     #   去掉尾部 "-XXX" 后, 再截掉末尾两位数字即协议名
@@ -1049,6 +1055,46 @@ sb_transport_json_client() { # <type> <path> <svc> <host> <ua>
     esac
 }
 
+# 服务器标识 -> 可安全写进节点 tag / 文件名的 ASCII slug。
+# 与 share.sh 的 gen_full_profile 里 Python slug 同一口径:
+#   非 [A-Za-z0-9._-] 的连续字符折成一个 "-", 去首尾 "-", 截 32 字符;
+#   纯中文/纯 emoji 时回退 hostname, 最终兜底 "server"。
+# 为什么两端必须一致: 聚合产物会给 outbound tag 再加一次此前缀
+# (outbound tag 已带同一前缀则跳过); 口径不同会出现 "prefix-prefix-tag"。
+sb_server_slug() { # <name> -> stdout
+    local s="${1:-}" h
+    s=$(printf '%s' "$s" | sed -E 's/[^A-Za-z0-9._-]+/-/g; s/^-+//; s/-+$//' 2>/dev/null)
+    s="${s:0:32}"
+    if [[ -z "$s" ]]; then
+        h=$(_sb_hostname)
+        h=$(printf '%s' "$h" | sed -E 's/[^A-Za-z0-9._-]+/-/g; s/^-+//; s/-+$//' 2>/dev/null)
+        s="${h:0:32}"
+        [[ -n "$s" ]] || s="server"
+    fi
+    printf '%s' "$s"
+}
+
+# 当前要加在**节点 tag** 上的前缀 (SB_SERVER_NAME 为空则不加)。
+# 非交互 create 的 `server_name` 字段与交互/批量的服务器标识共用这一个真源:
+# 以前只影响分享链接的 # 显示名 (sb_tag_display), 节点 tag 本身没变, 于是
+# schema 里叫"节点名前缀"、回执却给出不带前缀的 tag (K-06 假成功)。
+sb_server_tag_prefix() {
+    local sn="${SB_SERVER_NAME:-}"
+    [[ -n "$sn" ]] || return 0
+    sb_server_slug "$sn"
+}
+
+# <tag> -> 带服务器前缀的 tag (幂等: 已经带同一前缀不重复加)。
+sb_tag_prefixed() {
+    local tag="$1" p
+    p=$(sb_server_tag_prefix) || { printf '%s' "$tag"; return 0; }
+    [[ -n "$p" ]] || { printf '%s' "$tag"; return 0; }
+    case "$tag" in
+        "$p"-*) printf '%s' "$tag" ;;
+        *)      printf '%s-%s' "$p" "$tag" ;;
+    esac
+}
+
 # 分享链接 # 片段里显示的名字。
 # tag 是 ASCII (国旗 emoji 被剥掉了, 见 share.sh 的 slug), 但用户是**看**这个名字
 # 的 —— 列表里分不清两台服务器就没意义了。所以显示名把 emoji 加回去:
@@ -1058,7 +1104,7 @@ sb_transport_json_client() { # <type> <path> <svc> <host> <ua>
 sb_tag_display() { # <tag>
     local tag="$1" sn="${SB_SERVER_NAME:-}"
     [[ -n "$sn" ]] || { printf '%s' "$tag"; return 0; }
-    local ascii; ascii=$(printf '%s' "$sn" | sed 's/[^A-Za-z0-9._-]//g')
+    local ascii; ascii=$(sb_server_slug "$sn")
     [[ -n "$ascii" ]] || { printf '%s' "$tag"; return 0; }
     # tag 已经带前缀的话只换前缀那部分, 后面原样保留
     case "$tag" in

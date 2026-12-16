@@ -13,13 +13,16 @@ add_config() {
     local listen_ip listen_port idx file tag
     listen_ip=$(ask_listen_addr)
     listen_port=$(safe_read_port)
-    local rnd; rnd=$(reality_random_domain)     # 统一 domains.sh
+    local rnd; rnd=$(sb_arg DOMAIN || true)     # 非交互指定握手目标; 空则走统一 domains.sh
+    [[ -n "$rnd" ]] || rnd=$(reality_random_domain)
     print_info "伪装目标 (handshake): $rnd"
     local st_password ss_password server_ip
     st_password=$(openssl rand -base64 18 | tr -d '/+=' | head -c 20)
     ss_password=$(openssl rand -base64 16 | tr -d '\n')
+    # 节点名前缀: 必须在 tag 写进配置之前拿到
+    sb_ask_server_name_hook
     idx=$(get_next_index "$PROTO"); file="$SB_CONFIG_DIR/$PROTO-$idx.json"; tag="${PROTO}${idx}"
-    tag="$tag$(tag_form_suffix tls)"   # 名字体现传输方式
+    tag=$(sb_tag_prefixed "$tag$(tag_form_suffix tls)")   # 名字体现传输方式
 
     local json
     json=$(cat <<EOF
@@ -108,6 +111,7 @@ delete_config() {
     local idx file tag
     idx=$(printf "%02d" "$num"); file="$SB_CONFIG_DIR/$PROTO-$idx.json"; tag="${PROTO}${idx}"
     [[ -f "$file" ]] || { print_error "编号不存在"; return 1; }
+    tag=$(jq -r '.inbounds[0].tag // empty' "$file" 2>/dev/null); [[ -n "$tag" ]] || tag="${PROTO}${idx}"
     # 先取端口再删文件 —— 文件没了就再也证明不了这个端口属于本节点。
     # 交给 close_node_port 按"归属已确认"的口径关闭, 它只认 .fw-ports 登记过的
     # 端口, 且 sshd 在听的 / 系统常用端口一律不碰。

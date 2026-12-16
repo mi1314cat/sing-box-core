@@ -421,7 +421,7 @@ add_config() {
     file="$SB_CONFIG_DIR/$PROTO-$idx.json"
     # 名称要在 ECH 定了之后再算 (见 sb_resolve_tag)
     SB_TAG_FORM="tls"; sb_resolve_tag tls
-    tag="${PROTO}${idx}$(tag_form_suffix tls "$SB_TAG_EXTRA")"   # 名字体现方案
+    tag=$(sb_tag_prefixed "${PROTO}${idx}$(tag_form_suffix tls "$SB_TAG_EXTRA")")   # 名字体现方案
 
     local cert_paths_line
     cert_paths_line="\"certificate_path\": \"$CERT_FILE\", \"key_path\": \"$KEY_FILE\""
@@ -605,6 +605,7 @@ delete_config() {
     idx=$(printf "%02d" "$num")
     file="$SB_CONFIG_DIR/$PROTO-$idx.json"; tag="${PROTO}${idx}"
     [[ -f "$file" ]] || { print_error "编号不存在"; return 1; }
+    tag=$(jq -r '.inbounds[0].tag // empty' "$file" 2>/dev/null); [[ -n "$tag" ]] || tag="${PROTO}${idx}"
     delete_by_tag "$tag"
 }
 

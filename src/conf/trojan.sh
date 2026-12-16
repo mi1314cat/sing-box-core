@@ -136,6 +136,8 @@ add_config() {
     # REALITY 变体没被上面覆盖到 —— 它强制直连, 监听地址仍需询问
     [[ -n "$listen_ip" ]] || listen_ip=$(ask_listen_addr)
 
+    # 节点名前缀: 必须在 tag 拼进配置之前拿到
+    sb_ask_server_name_hook
     idx=$(get_next_index "$PROTO"); file="$SB_CONFIG_DIR/$PROTO-$idx.json"; tag="${PROTO}${idx}"
     # ask_cert 已决定: TLS_TYPE=reality 还是 selfsign/real —— 名字体现传输方式
     if [[ "${TLS_TYPE:-}" == "reality" ]]; then
@@ -157,7 +159,7 @@ add_config() {
     sb_ask_ech "$CERT_DOMAIN" "${ACCESS_MODE:-direct}" || return 1
     # 名称必须在 ECH/接入方式确定之后才算 —— 见 sb_resolve_tag 的说明
     sb_resolve_tag "${SB_TAG_FORM:-tls}"
-    tag="$tag$(tag_form_suffix "${SB_TAG_FORM:-tls}" "$SB_TAG_EXTRA")"
+    tag=$(sb_tag_prefixed "$tag$(tag_form_suffix "${SB_TAG_FORM:-tls}" "$SB_TAG_EXTRA")")
     local ech_srv=$(sb_ech_json_server)
     # 这里刻意不把 mux/ech 塞进 heredoc 模板 —— 模板里已经有一个跨行的
     # tr_line 赋值 (为了给 transport 留尾逗号), 再叠一层跨行变量会让 bash
@@ -339,6 +341,7 @@ delete_config() {
     local idx file tag
     idx=$(printf "%02d" "$num"); file="$SB_CONFIG_DIR/$PROTO-$idx.json"; tag="${PROTO}${idx}"
     [[ -f "$file" ]] || { print_error "编号不存在"; return 1; }
+    tag=$(jq -r '.inbounds[0].tag // empty' "$file" 2>/dev/null); [[ -n "$tag" ]] || tag="${PROTO}${idx}"
     delete_by_tag "$tag"
 }
 

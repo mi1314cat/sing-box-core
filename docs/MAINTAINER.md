@@ -129,7 +129,7 @@ touch "$T/config/00-log.json"          # 骨架分片，不算节点
 
 SINGBOX_ROOT="$T" ./kctl.sh capabilities --json | jq .      # 看 supported/reason
 SINGBOX_ROOT="$T" ./kctl.sh server nodes --json; echo $?     # 期望 0
-SINGBOX_ROOT="$T" ./kctl.sh server node create --proto vmess --port 23456 --json; echo $?  # 期望 3
+SINGBOX_ROOT="$T" ./kctl.sh server node create --proto nosuch --port 23456 --json; echo $?  # 期望 3
 SINGBOX_ROOT=/nonexistent ./kctl.sh status --json; echo $?   # 期望 7（DEPENDENCY_MISSING）
 
 # 3) 客户端侧（角色判定靠 nodes/）

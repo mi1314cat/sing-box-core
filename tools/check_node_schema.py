@@ -290,6 +290,70 @@ def main():
                "masquerade_content", "string 多行")
         print()
 
+        print("== D. 能力表真实性（未安装态不假 supported）+ 新增协议 schema ==")
+        rc, caps = kctl_json(["capabilities"], env)
+        cmds = ((caps.get("data") or {}).get("commands") or {})
+        sche = cmds.get("server.node.schema") or {}
+        cre = cmds.get("server.node.create") or {}
+        cpa = cmds.get("server.node.create.params") or {}
+        rem = cmds.get("server.node.remove") or {}
+        check(rc == 0 and sche.get("supported") is True,
+              "schema: 无内核二进制但模块+lib 齐备 → supported=true")
+        check(sche.get("protocols") == protos,
+              "schema.protocols == CREATE_PROTOS (%d 个)" % len(protos))
+        check(cre.get("supported") is False and "内核二进制" in (cre.get("reason") or ""),
+              "create: 没有可执行内核 → supported=false + 原因指到内核二进制")
+        check(cpa.get("supported") is False,
+              "create.params: 跟随 create 的运行时门槛 → false")
+        check(rem.get("supported") is False and "内核二进制" in (rem.get("reason") or ""),
+              "remove: 没有可执行内核 → supported=false")
+        # 新协议字段/默认值必须来自各自协议模块的真源
+        vm = {f["name"]: f for f in schemas["vmess"]["fields"]}
+        check(vm.get("cert", {}).get("default") == "none"
+              and {"none", "reality", "self", "real"} <= set(vm.get("cert", {}).get("values") or []),
+              "vmess cert 默认 none，取值含 none/reality/self/real")
+        check(vm.get("transport", {}).get("default") == "tcp" and "tr_path" in vm,
+              "vmess transport 字段齐全")
+        nv = {f["name"]: f for f in schemas["naive"]["fields"]}
+        check(nv.get("cert", {}).get("default") == "self"
+              and nv.get("cert", {}).get("values") == ["self", "real"],
+              "naive cert 默认 self，取值 self|real")
+        check("domain" in nv and "cert_file" in nv and "key_file" in nv,
+              "naive domain/cert_file/key_file 字段齐全")
+        st = {f["name"]: f for f in schemas["shadowtls"]["fields"]}
+        check("domain" in st and "utls_fp" in st and "cert" not in st,
+              "shadowtls 有 domain/utls_fp、没有 cert")
+        sn = {f["name"]: f for f in schemas["snell"]["fields"]}
+        check(sn.get("version", {}).get("default") == "5"
+              and sn.get("version", {}).get("values") == ["5", "6"]
+              and sn.get("obfs_mode", {}).get("default") == "none"
+              and sn.get("mode", {}).get("default") == "default"
+              and sn.get("psk", {}).get("secret") is True
+              and sn.get("reuse", {}).get("default") is False,
+              "snell version/psk/obfs_mode/obfs_host/mode/reuse 默认与真源一致")
+        rl = {f["name"]: f for f in schemas["reality"]["fields"]}
+        check(rl.get("dest_port", {}).get("default") == 443
+              and rl.get("transport", {}).get("values") == ["vision", "grpc", "http"]
+              and rl.get("transport", {}).get("default") == "vision"
+              and "tr_svc" in rl,
+              "reality dest/dest_port/transport/tr_svc 字段齐全")
+
+        print()
+        print("== E. server_name 参数对所有协议都走同一校验（角色短路，不建节点） ==")
+        cen = {"SINGBOX_ROOT": root, "KCTL_ROLE": "client"}
+        for p in protos:
+            rc, doc = kctl_json(["server", "node", "create", "--proto", p,
+                                 "--params", json.dumps({"server_name": "verify-sb"})], cen)
+            check(rc == 3 and (doc.get("code") == "UNSUPPORTED")
+                  and "客户端角色" in (doc.get("message") or ""),
+                  "%s server_name=verify-sb 通过参数校验 → 角色检查 rc=3" % p)
+            rc, doc = kctl_json(["server", "node", "create", "--proto", p,
+                                 "--params", json.dumps({"server_name": "bad prefix!"})], cen)
+            got = (doc.get("data") or {}).get("field")
+            check(rc == 2 and doc.get("code") == "INVALID_ARGUMENT" and got == "server_name",
+                  "%s server_name 非法字符 → rc=2 field=server_name" % p)
+        print()
+
         if FAIL:
             print("%d passed / %d FAILED" % (PASS, FAIL))
             if a.keep:

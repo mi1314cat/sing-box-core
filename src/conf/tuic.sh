@@ -120,10 +120,12 @@ add_config() {
 
     # 取序号与文件路径 (这两行之前被改 tag 时误删了 —— 结果 write_config 收到
     # 空的路径, 报 "lib.sh: line 1965: : No such file or directory")
+    # 节点名前缀: 必须在 tag 写进配置之前拿到
+    sb_ask_server_name_hook
     idx=$(get_next_index "$PROTO"); file="$SB_CONFIG_DIR/$PROTO-$idx.json"
     # 名称要在 ECH 定了之后再算 (见 sb_resolve_tag)
     SB_TAG_FORM="tls"; sb_resolve_tag tls
-    tag="${PROTO}${idx}$(tag_form_suffix tls "$SB_TAG_EXTRA")"   # 名字体现方案
+    tag=$(sb_tag_prefixed "${PROTO}${idx}$(tag_form_suffix tls "$SB_TAG_EXTRA")")   # 名字体现方案
     # 内核 ECH: 我们自己终结 TLS, 解密 inner ClientHello 靠的就是这把私钥
     local ech_srv; ech_srv=$(sb_ech_json_server)
     local ech_sep=""; [[ -n "$ech_srv" ]] && ech_sep=", $ech_srv"
@@ -212,6 +214,7 @@ delete_config() {
     local idx file tag
     idx=$(printf "%02d" "$num"); file="$SB_CONFIG_DIR/$PROTO-$idx.json"; tag="${PROTO}${idx}"
     [[ -f "$file" ]] || { print_error "编号不存在"; return 1; }
+    tag=$(jq -r '.inbounds[0].tag // empty' "$file" 2>/dev/null); [[ -n "$tag" ]] || tag="${PROTO}${idx}"
     delete_by_tag "$tag"
 }
 

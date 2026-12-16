@@ -62,7 +62,10 @@ add_config() {
         esac
     fi
 
+    # 节点名前缀: 必须在 tag 写进配置之前拿到
+    sb_ask_server_name_hook
     idx=$(get_next_index "$PROTO"); file="$SB_CONFIG_DIR/$PROTO-$idx.json"; tag="${PROTO}${idx}$(tag_form_suffix plain "${SB_PRESET_TAG:-}")"   # 名字体现档位与方案
+    tag=$(sb_tag_prefixed "$tag")
     sb_ask_multiplex shadowsocks server; local _mux=$(sb_mux_json_server)
     local mux_line=""
     [[ -n "$_mux" ]] && mux_line=",
@@ -150,6 +153,7 @@ delete_config() {
     local idx file tag
     idx=$(printf "%02d" "$num"); file="$SB_CONFIG_DIR/$PROTO-$idx.json"; tag="${PROTO}${idx}"
     [[ -f "$file" ]] || { print_error "编号不存在"; return 1; }
+    tag=$(jq -r '.inbounds[0].tag // empty' "$file" 2>/dev/null); [[ -n "$tag" ]] || tag="${PROTO}${idx}"
     delete_by_tag "$tag"
 }
 

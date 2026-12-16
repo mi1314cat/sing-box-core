@@ -61,22 +61,41 @@ add_config() {
     listen_port=$(safe_read_port)
     echo -n "" >&2
     local pick dest sni dport
-    pick=$(pick_dest)
-    dest="${pick%%|*}"; sni="${pick#*|}"; sni="${sni%%|*}"; dport="${pick##*|}"
+    if dest=$(sb_arg DEST); then
+        [[ "$dest" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ && "$dest" == *.* ]] \
+            || { print_error "SB_ARG_DEST 不是合法域名: $dest"; return 1; }
+        sni="$dest"
+        dport=$(sb_arg DEST_PORT || echo "443")
+        [[ "$dport" =~ ^[0-9]+$ ]] && (( dport >= 1 && dport <= 65535 )) \
+            || { print_error "SB_ARG_DEST_PORT 必须是 1-65535: $dport"; return 1; }
+    else
+        pick=$(pick_dest)
+        dest="${pick%%|*}"; sni="${pick#*|}"; sni="${sni%%|*}"; dport="${pick##*|}"
+    fi
     # dest 必须实测: 同密钥同端口, 只换 dest 就能从 5/5 变 0/5。
     # 选完立刻把最终 dest 摆出来, 方便用户连不上时第一时间换。
     print_info "REALITY dest = $dest:$dport  (若连不上, 换 dest 再排查)"
     print_info "  实测可用: openjdk.org / www.mysql.com / www.apple.com"
 
-    echo -n "Reality transport: 1) vision(TCP) 2) gRPC 3) HTTP/2 [默认1]: " >&2
-    read -r tv
-    case "$(clean_input "$tv")" in
-        2) TRANSPORT="grpc" ;;
-        3) TRANSPORT="http" ;;
-        *) TRANSPORT="vision" ;;
-    esac
+    if tv=$(sb_arg TRANSPORT); then
+        case "$(clean_input "$tv")" in
+            vision|grpc|http) TRANSPORT="$tv" ;;
+            *) print_error "SB_ARG_TRANSPORT 只接受 vision|grpc|http: $tv"; return 1 ;;
+        esac
+    else
+        echo -n "Reality transport: 1) vision(TCP) 2) gRPC 3) HTTP/2 [默认1]: " >&2
+        read -r tv
+        case "$(clean_input "$tv")" in
+            2) TRANSPORT="grpc" ;;
+            3) TRANSPORT="http" ;;
+            *) TRANSPORT="vision" ;;
+        esac
+    fi
     local svc_name=""
-    [[ "$TRANSPORT" == "grpc" ]] && { svc_name=$(safe_read "grpc service_name" "grpcSvc"); print_info "service_name=$svc_name"; }
+    if [[ "$TRANSPORT" == "grpc" ]]; then
+        svc_name=$(sb_arg TR_SVC || safe_read "grpc service_name" "grpcSvc")
+        print_info "service_name=$svc_name"
+    fi
 
     local uuid sid
     uuid=$(cat /proc/sys/kernel/random/uuid 2>/dev/null || uuidgen)
@@ -84,7 +103,7 @@ add_config() {
 
     idx=$(get_next_index "$PROTO")
     local file="$SB_CONFIG_DIR/$PROTO-$idx.json" tag="${PROTO}${idx}"
-    tag="$tag$(tag_form_suffix reality)"   # 名字体现传输方式
+    tag=$(sb_tag_prefixed "$tag$(tag_form_suffix reality)")   # 名字体现传输方式
 
     # QA-F1: 服务端 users 必须带与客户端一致的 flow (vision 才有), 否则客户端 flow mismatch 全部不可连
     local FLOW_JSON=""
@@ -187,7 +206,7 @@ list_configs() {
         [[ -f "$f" ]] || continue
         local idx tag port uuid sni
         idx=$(basename "$f" .json | cut -d'-' -f2)
-        tag="${PROTO}${idx}"
+        tag=$(jq -r '.inbounds[0].tag // empty' "$f" 2>/dev/null); [[ -n "$tag" ]] || tag="${PROTO}${idx}"
         port=$(jq -r '.inbounds[0].listen_port' "$f")
         uuid=$(jq -r '.inbounds[0].users[0].uuid' "$f")
         sni=$(jq -r '.inbounds[0].tls.reality.handshake.server' "$f")
@@ -206,6 +225,7 @@ delete_config() {
     idx=$(printf "%02d" "$num")
     file="$SB_CONFIG_DIR/$PROTO-$idx.json"; tag="${PROTO}${idx}"
     if [[ ! -f "$file" ]]; then print_error "编号不存在"; return 1; fi
+    tag=$(jq -r '.inbounds[0].tag // empty' "$file" 2>/dev/null); [[ -n "$tag" ]] || tag="${PROTO}${idx}"
     # 先取端口再删文件 —— 文件没了就再也证明不了这个端口属于本节点。
     # 交给 close_node_port 按"归属已确认"的口径关闭, 它只认 .fw-ports 登记过的
     # 端口, 且 sshd 在听的 / 系统常用端口一律不碰。

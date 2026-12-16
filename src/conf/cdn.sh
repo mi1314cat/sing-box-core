@@ -114,12 +114,20 @@ cdn_cert_domain() {
 SB_CDN_SEEN_LOC=" "
 
 cdn_render_location() {
-    local f="$1" tag port path svc ttype
+    local f="$1" tag port path svc ttype node_crt
     tag=$(jq -r '.inbounds[0].tag' "$f")
     port=$(jq -r '.inbounds[0].listen_port' "$f")
     ttype=$(jq -r '.inbounds[0].transport.type // "ws"' "$f")
     path=$(cdn_node_path "$f")
     svc=$(cdn_node_service "$f")
+    # 节点自己的 TLS 证书：作为 nginx→节点这一跳的信任锚（自签/Origin CA 也能用
+    # proxy_ssl_verify on 真校验，而不是关掉校验）。容器内若看不到该路径，nginx -t
+    # 会明确失败（优于静默不校验）。
+    node_crt=$(jq -r '.inbounds[0].tls.certificate_path // empty' "$f" 2>/dev/null)
+    # nginx 在容器里时，trusted_certificate 必须是容器内路径（只读映射）。
+    if [[ -n "$node_crt" ]] && declare -F cdn_map_host_to_nginx >/dev/null 2>&1; then
+        node_crt="$(cdn_map_host_to_nginx "$node_crt")"
+    fi
 
     printf '    # ---- %s  (回源 TLS → 127.0.0.1:%s, %s) ----\n' "$tag" "$port" "$ttype"
     case "$ttype" in
@@ -164,7 +172,9 @@ cdn_render_location() {
                 SB_CDN_SEEN_LOC+="$path "
             printf '    location %s {\n' "$path"
             printf '        proxy_ssl_server_name on;              # 回源 TLS SNI\n'
-            printf '        proxy_ssl_verify off;                   # Origin CA 不在系统信任库\n'
+            printf '        proxy_ssl_verify on;                    # 必须校验回源证书（不再 off）\n'
+            [[ -n "$node_crt" ]] && printf '        proxy_ssl_trusted_certificate %s;\n' "$node_crt"
+            printf '        proxy_ssl_name $host;                   # 主机名校验用回源 SNI\n'
             printf '        proxy_pass https://127.0.0.1:%s;         # https:// —— 必须是 TLS\n' "$port"
             printf '        proxy_http_version 1.1;                # ws / httpupgrade 都是 1.1 升级\n'
             printf '        proxy_set_header Upgrade $http_upgrade;         # WebSocket 升级\n'

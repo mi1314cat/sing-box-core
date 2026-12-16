@@ -249,13 +249,15 @@ add_config() {
     sb_ask_ech "$CERT_DOMAIN" direct || return 1
     ask_anytls_padding || return 1
 
+    # 节点名前缀: 必须在 tag 写进配置之前拿到
+    sb_ask_server_name_hook
     idx=$(get_next_index "$PROTO"); file="$SB_CONFIG_DIR/$PROTO-$idx.json"; tag="${PROTO}${idx}"
     # 名字体现传输方式与 ECH。sb_resolve_tag 必须在 sb_ask_ech 之后调用 ——
     # ECH 开没开要到那一步才定, 用预置标签直接拼会产出一个写着 -ECH 其实没开
     # 的节点名 (用户在客户端列表里唯一的线索就是名字)。
     SB_TAG_FORM="tls"; [[ "${TLS_TYPE:-}" == "reality" ]] && SB_TAG_FORM="reality"
     sb_resolve_tag "$SB_TAG_FORM"
-    tag="$tag$(tag_form_suffix "$SB_TAG_FORM" "$SB_TAG_EXTRA")" || tag="$tag$(tag_form_suffix tls "${SB_PRESET_TAG:-}")"
+    tag=$(sb_tag_prefixed "$tag$(tag_form_suffix "$SB_TAG_FORM" "$SB_TAG_EXTRA")") || tag=$(sb_tag_prefixed "$tag$(tag_form_suffix tls "${SB_PRESET_TAG:-}")")
     local json
     # padding_scheme 是字符串数组, sing-box 用 \n join -> 每行一个元素
     # padding_scheme: sing-box 用 "\n" join 数组元素 -> 每个元素必须正好是一行规则,
@@ -466,7 +468,7 @@ list_configs() {
         [[ -f "$f" ]] || continue
         found=1
         local idx tag port
-        idx=$(basename "$f" .json | cut -d'-' -f2); tag="${PROTO}${idx}"
+        idx=$(basename "$f" .json | cut -d'-' -f2); tag=$(jq -r '.inbounds[0].tag // empty' "$f" 2>/dev/null); [[ -n "$tag" ]] || tag="${PROTO}${idx}"
         port=$(jq -r '.inbounds[0].listen_port' "$f")
         printf "  %s) %s 端口:%s\n" "$idx" "$tag" "$port" >&2
     done
@@ -493,6 +495,7 @@ delete_config() {
     idx=$(printf "%02d" "$num")
     file="$SB_CONFIG_DIR/$PROTO-$idx.json"; tag="${PROTO}${idx}"
     [[ -f "$file" ]] || { print_error "编号不存在"; return 1; }
+    tag=$(jq -r '.inbounds[0].tag // empty' "$file" 2>/dev/null); [[ -n "$tag" ]] || tag="${PROTO}${idx}"
     delete_by_tag "$tag"
 }
 

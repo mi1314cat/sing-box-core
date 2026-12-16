@@ -6,7 +6,7 @@
 
 
 - **一个统一 systemd 服务**，绝不为协议开独立服务；多协议节点通过 sing-box `-C` 多文件合并加载。
-- **11 个协议模块（含 Snell）+ 35 个预置方案**（协议 × TLS 模式 × 传输的常用组合），建节点时选编号即可。
+- **11 个协议模块（含 Snell）+ 37 个预置方案**（协议 × TLS 模式 × 传输的常用组合），建节点时选编号即可。
 - 协议模块独立 `src/conf/*.sh`，Reality 伪装域名运行时拉取
   https://raw.githubusercontent.com/mi1314cat/One-click-script/main/domains.sh 统一源 `random_website()`（本地不复制），失败才回退 `www.oracle.com`。
 
@@ -47,6 +47,12 @@ bash <(curl -Ls https://github.com/mi1314cat/sing-box-core/raw/refs/heads/main/i
 执行后：获取项目 → 初始化 → 自动进入中文管理面板。面板首页显示服务状态 / 版本 / 节点数，
 按编号菜单操作。已装机器先显示状态再进面板（输入 `u` 可热更新）。
 也可显式：`install.sh server|client` 或 `install.sh update`。
+
+真正无交互（脚本/PCC/自动化）用：`install.sh server --non-interactive`（或 `--yes`）。
+非交互模式不提问、装完**不进管理面板**、默认保留用户数据；`--no-share` 跳过自动安装
+公共分享服务，`--skip-deps` 跳过依赖安装，`--log-file FILE` 指定日志（默认
+`<安装根>/install.log`）。`install.sh update --non-interactive` 只做更新并返回退出码；
+`install.sh uninstall --force [--purge]` 直接转发给卸载脚本。退出码：0 成功 / 1 失败 / 2 参数错。
 
 ### 无交互预设安装
 
@@ -130,7 +136,7 @@ bash ./install-preset.sh --profile recommended --json    # 真正安装，stdout
 
 ## 协议与预置方案
 
-11 个协议模块（含 Snell），35 个预置方案：
+11 个协议模块（含 Snell），37 个预置方案：
 | 协议 | 预置数 | 模块 | 说明 |
 |---|:--:|---|---|
 | VLESS | 9 | `vless.sh` | REALITY ×4 + CDN(ws/grpc/h2) ×3 + CDN+ECH ×2 |
@@ -1221,14 +1227,20 @@ rebuild with -tags with_gvisor
 ## 卸载
 
 ```bash
-bash conf/uninstall.sh       # 1) 卸载 SB 整套  2) 仅停服务
+bash conf/uninstall.sh                    # 交互菜单：1) 卸载面板  2) 仅停服务
+bash conf/uninstall.sh --force            # 非交互：停服务+移除面板脚本/内核，保留用户数据
+bash conf/uninstall.sh --force --purge    # 非交互：先备份，再连用户数据一起删除
+bash conf/uninstall.sh --force --backup-dir /path/to/backup --log-file x.log
 ```
 
 停止并移除仅 SB 自家的 systemd 单元（`sing-box.service` / `sing-box-share.service`），
-可选删数据目录 `/root/catmi/sing-box`。
+可选删数据目录 `/root/catmi/sing-box`。**默认保留**用户数据（`config/`、`out/`、`cert/`、
+`ech/`、`share-state/`、`backup/`），只在显式 `--purge`/`--wipe` 或交互确认后删除；
+无论哪种模式都会先备份整个安装根到备份目录（默认在安装根上级目录）。
 
 **绝不触碰**其它 systemd 服务、证书（`/etc/letsencrypt` 等）、客户端侧 `sb-client`。
-删除前会显示确切影响范围，必须 `yes` 确认。
+交互式删除前会显示确切影响范围并要求输入 `yes`；`--force`/`--yes`/`--non-interactive`
+完全不读 stdin，防火墙/Nginx 片段默认不动（需显式 `--firewall` / `--cdn`）。
 
 ---
 

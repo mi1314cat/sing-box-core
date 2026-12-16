@@ -91,6 +91,33 @@ cdn_nginx_mode() {
     esac
 }
 
+# ---------- 宿主证书路径 → nginx 容器内路径 ----------
+# nginx 在 Docker 里时，location 里的 proxy_ssl_trusted_certificate 必须是
+# 容器内路径（宿主 /home/web/certs -> 容器 /etc/nginx/certs）。只读映射；
+# 不在任何挂载里就原样返回（后面 nginx -t 会明确失败，而不是静默不校验）。
+cdn_map_host_to_nginx() {
+    local p="${1:-}" probe kind c mounts src dst best_src="" best_dst="" bestlen=0
+    [[ -n "$p" ]] || return 0
+    probe="$(cdn_probe_nginx 2>/dev/null)"
+    kind="${probe%%$'\t'*}"
+    [[ "$kind" == "docker" ]] || { printf '%s' "$p"; return 0; }
+    c="$(printf '%s' "$probe" | cut -f2)"
+    [[ -n "$c" ]] || { printf '%s' "$p"; return 0; }
+    mounts="$(docker inspect "$c" --format '{{range .Mounts}}{{.Source}}{{"\t"}}{{.Destination}}{{println}}{{end}}' 2>/dev/null)" || mounts=""
+    [[ -n "$mounts" ]] || { printf '%s' "$p"; return 0; }
+    while IFS=$'\t' read -r src dst; do
+        [[ -n "$src" && -n "$dst" ]] || continue
+        if [[ "$p" == "$src"/* && ${#src} -gt $bestlen ]]; then
+            bestlen=${#src}; best_src="$src"; best_dst="$dst"
+        fi
+    done <<< "$mounts"
+    if [[ -n "$best_src" ]]; then
+        printf '%s%s' "$best_dst" "${p#"$best_src"}"
+    else
+        printf '%s' "$p"
+    fi
+}
+
 # ---------- 候选配置目录 (按优先级, 全部来自探测或常见布局) ----------
 # 这些只是**候选**; cdn_find_site_file 会逐个 grep 验证, 验证不通过就不写。
 cdn_config_roots() {

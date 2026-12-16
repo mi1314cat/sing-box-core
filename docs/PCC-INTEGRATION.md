@@ -78,11 +78,13 @@ echo $?
 | `server nodes` | `{node_count, nodes[{id,protocol,port,file}], unreadable_shards?}` |
 | `server config validate` | `{kernel, config, valid, cmd:"sing-box check -c <file>", output_tail}`；失败时追加 `failures[{file,output_tail}]`、`checked`、`failed` |
 | `server node export [--name TAG]` | `{kernel, secrets_included:false, nodes[{name,protocol,port,config}], skipped_unreadable?}` |
+| `server node schema --proto <id>` | `{kernel, proto, protocol_label, fields[], presets[], excluded_args[], meta}`（只读、无需内核二进制） |
 | `server node create --proto --port [--domain] [--prefix] [--cert] [--flow] [--server-addr]` | `{kernel, node, protocol, port, config}` |
+| `server node create --proto <id> --params JSON` | 同上 + `used_defaults[] / effective{} / overridden_by_flags[] / warnings[]` |
+| `server node remove --name <tag>` | `{id, deleted, config, port, port_closed, files_removed, service, log_tail}`；tag 不含时 `NOT_FOUND(4)` |
 | `service status\|start\|stop\|restart` | status: `{unit, active, enabled}`；动作: `{unit, action, done}` |
 
-**没有 `server node remove`**（见 §3）。任何未实现的子命令都落到 `*)` 分支：
-`{"ok":false,"code":"UNSUPPORTED","message":"server node remove 未实现"}`，退出 **3**。
+任何未实现的子命令都落到 `*)` 分支：`{"ok":false,"code":"UNSUPPORTED",...}`，退出 **3**。
 
 ## 3. 真实能力（读 `kctl.sh capabilities`）
 
@@ -95,14 +97,18 @@ echo $?
 | `server.nodes` | `sing-box.sh` 存在 | 缺失 → `"未安装服务端组件"` |
 | `server.config.validate` | `sing-box.sh` 存在 **且** `config/` 是目录 **且** 内核二进制可执行 | `mode:"per-file"`、`argv:["--json"]`；缺内核时 `reason:"未找到可执行的 sing-box 内核二进制"` |
 | `server.node.export` | `sing-box.sh` 存在 **且** `config/` 是目录（**不需要内核**，它只读文件名/端口） | `secrets_included:false`、`argv:["--name","--json"]` |
-| `server.node.create` | 服务端组件 **且** 内核可执行 **且** `conf/vless.sh` 存在 | `protocols:["vless"]`、`auto:["uuid","reality_keypair","selfsigned_cert","port"]`、`argv:["--proto","--port","--domain"]` |
+| `server.node.schema` | 服务端组件 **且** 至少一个协议模块 + 同目录 `lib.sh` **且** python3 | `protocols` 只列本机真实存在的模块；不需要内核二进制/root |
+| `server.node.create` | 服务端组件 **且** 内核可执行 **且** 协议模块+lib 齐备 **且** `config/` **且** jq/python3 | `protocols` 只列可建协议（`CREATE_PROTOS` 交集本机模块）、`auto`、`argv` |
+| `server.node.create.params` | 跟随 `server.node.create` | 未知 key → `INVALID_ARGUMENT(2)`；回执含 `effective/warnings` |
+| `server.node.remove` | 服务端组件 **且** `config/` **且** 内核可执行 **且** lib/jq/python3/ss | 幂等：tag 不存在返回 `NOT_FOUND(4)` |
 
 三者行为细节：
 
-**`server.node.create` —— 当前仅 `vless`。**
-`CREATE_PROTOS=(vless)`，其它协议一律 `UNSUPPORTED`（退出 3），
-`reason` 会列出已支持列表。流程：参数全量前置校验 → 端口占用检查（`ss -tuln` + 已有 `config/*.json` 的
-`listen_port`）→ 把答案塞进 `SB_ARG_*` 调 `conf/vless.sh add`（stdin `/dev/null`，`timeout 120`）→
+**`server.node.create` —— 11 个协议模块全量。**
+`CREATE_PROTOS=(vless vmess trojan shadowsocks hysteria2 tuic anytls shadowtls naive snell reality)`，
+每个协议都用同一份 `SB_PRESETS` 与协议模块自身的 `SB_ARG_*` 参数层；未知协议仍 `UNSUPPORTED`（退出 3），
+`reason` 会列出本机实际支持的列表。流程：参数全量前置校验 → 端口占用检查（`ss -tuln` + 已有 `config/*.json` 的
+`listen_port`）→ 把答案塞进 `SB_ARG_*` 调 `conf/<proto>.sh add`（stdin `/dev/null`，`timeout 120`）→
 用 `comm` 比对前后分片集合发现"新增的那一个文件" → **再用内核整体复核** `sing-box check -D $ROOT -C $ROOT/config`，
 不通过就删掉 → 从落盘 JSON 里读回 `tag`/`listen_port`。
 硬保证：`rc=124`（超时）会把新增分片全部删除；"返回成功但没有新增文件"→ `INTERNAL`（拒绝假成功）；
@@ -118,10 +124,9 @@ echo $?
 `private_key`、`short_id`；末尾还有一道 `grep -Eq 'uuid|password|private_key|short_id'` 二次防线，
 命中就 `INTERNAL` 拒绝输出（宁可失败也不带出去）。`port` 取 `inbounds[0].listen_port`。
 
-**`remove` 未实现（如实写）**：`kctl.sh` 里不存在 `server node remove`。
-PCC manifest 里那条 `node.delete.machine`（描述里写着"调用 `kctl server node remove --json`"）
-在当前内核上**必然**拿到 `UNSUPPORTED`/3。正确姿势是如实显示"该内核未提供删除能力"，
-不要把 3 当成失败、更不要在前端假装删成功。删除请走交互入口（`sing-box.sh node` / `conf/batch.sh wipe`）。
+**`remove` 已实现**：`kctl server node remove --name <tag>` 走 `lib.sh::sb_delete_node_by_tag`
+（与交互菜单同一份清理逻辑：配置片段 / 客户端产物 / 分享 / 聚合 / 端口 / CDN）。tag 不存在返回 `NOT_FOUND(4)`，
+幂等。删除前会按 inbound tag 精确匹配，带服务器前缀的 tag（如 `myserver-vless01-TLS`）也可以删。
 
 ## 4. `SB_ARG_*` 参数层：是什么、为什么
 
@@ -136,7 +141,7 @@ SB_ROOT SB_CONFIG_DIR SB_OUT_DIR SB_BACKUP_DIR SB_BIN SB_SERVICE      # 路径/�
 SB_ARG_CERT SB_ARG_TRANSPORT=tcp SB_ARG_ACCESS_MODE=direct            # 证书/传输/接入方式
 SB_ARG_FLOW SB_ARG_MUX=0 SB_ARG_FRAGMENT=0 SB_ARG_ECH=0               # 流控/多路/分片/ECH
 SB_ARG_UTLS_FP=chrome SB_ARG_PRESET=none SB_ARG_SERVER_ADDR            # uTLS 指纹/预置/对外地址
-SB_ARG_SERVER_NAME SB_NO_NAME_PROMPT=1                                # 节点名前缀 + 关掉前缀提问
+SB_ARG_SERVER_NAME SB_NO_NAME_PROMPT=1                                # 节点名前缀（写进节点 tag）+ 关掉前缀提问
 SB_ARG_PORT SB_ARG_DOMAIN                                             # 仅在给了时才追加
 ```
 

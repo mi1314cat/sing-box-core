@@ -11,12 +11,27 @@ REPO="https://github.com/mi1314cat/sing-box-core"
 SRV_ROOT="${SRV_ROOT:-/root/catmi/sing-box}"
 CLI_ROOT="${CLI_ROOT:-/opt/sb-client}"
 SRC_DIR="${SRC_DIR:-$SRV_ROOT/src-upstream}"
+ROLLBACK_ARMED=0
+ROLLBACK_DIR=""
+NONINTERACTIVE=0
+NO_PANEL=0
+NO_SHARE=0
+SKIP_DEPS=0
 RED='\033[31m'; GREEN='\033[32m'; YELLOW='\033[33m'; BLUE='\033[36m'; PLAIN='\033[0m'
 info(){ printf "${BLUE}[INFO] %s${PLAIN}\n" "$*"; }
 ok(){   printf "${GREEN}[OK]   %s${PLAIN}\n" "$*"; }
 warn(){ printf "${YELLOW}[WARN] %s${PLAIN}\n" "$*"; }
 err(){  printf "${RED}[ERROR] %s${PLAIN}\n" "$*" >&2; }
-die(){  err "$*"; printf "${RED}请根据上面的原因检查后重试。安装没有完成。${PLAIN}\n" >&2; exit 1; }
+die(){  err "$*"
+    if [[ "${ROLLBACK_ARMED:-0}" == "1" && -n "${ROLLBACK_DIR:-}" ]]; then
+        ewarn "安装失败，正在从备份回滚: $ROLLBACK_DIR"
+        if restore_scripts "$ROLLBACK_DIR"; then
+            ok "已回滚到安装前状态"
+        else
+            err "回滚不完整，请手工用备份覆盖: $ROLLBACK_DIR"
+        fi
+    fi
+    printf "${RED}请根据上面的原因检查后重试。安装没有完成。${PLAIN}\n" >&2; exit 1; }
 
 # 放行一个端口 (ufw / firewalld / iptables); install.sh 不依赖 lib.sh, 故自带一份
 open_port() {
@@ -80,6 +95,8 @@ sb_proxy_apply() { # $1 = 代理地址; 空 = 直连
 }
 
 sb_pick_proxy() { # 安装时让用户选下载通道; 默认直连
+    # 非交互模式绝不提问 (也不能被 TTY 探测绕进去)
+    if (( ${NONINTERACTIVE:-0} )); then return 0; fi
     # 已显式配置: 不打扰
     if [[ -n "${https_proxy:-}${http_proxy:-}" ]]; then
         info "下载通道: 环境变量 ${https_proxy:-$http_proxy}"
@@ -652,6 +669,14 @@ auto_update() {
 # server 安装(非交互走一键): 每一步真实验证, 任一失败即停
 do_server() {
     info "正在初始化 Sing-box 服务端..."
+    # 已有安装: 先做完整脚本备份, 之后任一步失败由 die() 自动回滚。
+    # 不备份用户配置/证书/节点 (本函数也不修改它们), 只备份会被覆盖的脚本。
+    if [[ -f "$SRV_ROOT/sing-box.sh" ]]; then
+        info "检测到已有安装，备份当前脚本以便失败回滚..."
+        ROLLBACK_DIR=$(backup_scripts) || ROLLBACK_DIR=""
+        [[ -n "$ROLLBACK_DIR" ]] || die "无法创建完整回滚备份，已中止安装"
+        ROLLBACK_ARMED=1
+    fi
     mkdir -p "$SRV_ROOT"/{conf,config,out,backup,share/shares} || die "目录创建失败"
     cp -rf "$SRC_DIR/src/conf/." "$SRV_ROOT/conf/" || die "模块复制失败"
     cp -f "$SRC_DIR/src/sing-box.sh" "$SRV_ROOT/" || die "面板复制失败"
@@ -691,7 +716,7 @@ EOF
         #   不会重复安装、不会重新占端口、不会覆盖已有的分享数据。
         #
         #   失败**不能**让安装失败: 分享不是内核的核心功能。
-        if [[ -f "$SRV_ROOT/conf/share_client.py" ]]; then
+        if (( ! NO_SHARE )) && [[ -f "$SRV_ROOT/conf/share_client.py" ]]; then
             # 前缀必须是**字面量**, 不能是变量: 脚本第 9 行是 set -u, 而这条路上
             # 一个未定义的装饰符号会让整次安装以 `ARROW: unbound variable` 中断,
             # 留下半装状态。历史上就是这么踩的 (4dc865c 删掉了头部的 ARROW='→'
@@ -743,7 +768,7 @@ EOF
             close_port 9292 >/dev/null 2>&1
             ok "已停用旧的 sing-box-share.service (分享已迁到公共服务)"
         fi
-        if _pss_port=$(SHARE_PROVIDER=sing-box python3 "$SRV_ROOT/conf/share_client.py" ensure 2>/dev/null) \
+        if (( ! NO_SHARE )) && _pss_port=$(SHARE_PROVIDER=sing-box python3 "$SRV_ROOT/conf/share_client.py" ensure 2>/dev/null) \
            && [[ -n "$_pss_port" ]]; then
             # 公共服务的端口由它自己决定(可能因端口回避不是 9443), 防火墙要放行的是它
             if open_port "$_pss_port" >/dev/null 2>&1; then
@@ -762,11 +787,16 @@ EOF
     ok "Sing-box 安装完成"
     echo "  版本: $(server_ver)  路径: $SRV_ROOT"
     echo "--------------------------------"
-    read -r -p "按回车进入管理面板..." _
-    SB_ROOT="$SRV_ROOT" bash "$SRV_ROOT/sing-box.sh"
-    # 面板里的「更新管理脚本」只会拷 src/**, 碰不到仓库根的 kctl.sh。面板退出后
-    # 用它的源码缓存补一次 (不联网), 让 kctl 与刚更新的面板同版本。
-    kctl_refresh || true
+    if (( NONINTERACTIVE || NO_PANEL )); then
+        ok "非交互模式: 跳过管理面板"
+    else
+        read -r -p "按回车进入管理面板..." _
+        SB_ROOT="$SRV_ROOT" bash "$SRV_ROOT/sing-box.sh"
+        # 面板里的「更新管理脚本」只会拷 src/**, 碰不到仓库根的 kctl.sh。面板退出后
+        # 用它的源码缓存补一次 (不联网), 让 kctl 与刚更新的面板同版本。
+        kctl_refresh || true
+    fi
+    ROLLBACK_ARMED=0
 }
 
 do_client() {
@@ -827,8 +857,12 @@ do_client() {
     [[ -f "$CLI_ROOT/ui/index.html" ]] && printf "  Web UI:     http://%s:%s/ui/  (密钥见面板 11 项)\n" "$chost" "$cport"
     echo "--------------------------------"
     ok "客户端安装完成"
-    read -r -p "按回车进入管理面板..." _
-    CLIENT_ROOT="$CLI_ROOT" bash /usr/local/bin/sb-client
+    if (( NONINTERACTIVE || NO_PANEL )); then
+        ok "非交互模式: 跳过管理面板"
+    else
+        read -r -p "按回车进入管理面板..." _
+        CLIENT_ROOT="$CLI_ROOT" bash /usr/local/bin/sb-client
+    fi
 }
 
 # 已装机器重复运行: 不覆盖配置, 交给面板
@@ -849,23 +883,86 @@ existing() {
     auto_update || rc=$?
     [[ $rc -eq 10 ]] && ok "当前已是最新版本"
     echo
-    SB_ROOT="$SRV_ROOT" bash "$SRV_ROOT/sing-box.sh"
-    # 同 do_server 结尾: 面板内「更新管理脚本」之后, kctl 在这里跟上 (不联网)。
-    kctl_refresh || true
+    if (( NONINTERACTIVE || NO_PANEL )); then
+        ok "已跳过管理面板 (更新退出码=$rc)"
+    else
+        SB_ROOT="$SRV_ROOT" bash "$SRV_ROOT/sing-box.sh"
+        # 同 do_server 结尾: 面板内「更新管理脚本」之后, kctl 在这里跟上 (不联网)。
+        kctl_refresh || true
+    fi
 }
 
-if [[ -d /run/systemd/system ]] && systemctl is-active sing-box >/dev/null 2>&1 \
-   && [[ -x "$SRV_ROOT/sing-box.sh" ]]; then
-    existing; exit $?
+setup_inst_log() {
+    local lf="${1:-}"
+    [[ -n "$lf" ]] || return 0
+    LOG_FILE="$lf"
+    mkdir -p "$(dirname "$lf")" 2>/dev/null || true
+    if command -v tee >/dev/null 2>&1; then
+        exec > >(tee -a "$lf") 2>&1
+        trap 'rc=$?; printf "[exit=%s] %s\n" "$rc" "$(date +%Y-%m-%dT%H:%M:%S)" >>"$LOG_FILE"' EXIT
+        info "安装日志: $lf"
+    fi
+    return 0
+}
+
+usage() {
+    cat >&2 <<'EOF'
+用法: install.sh [server|client|update|uninstall] [选项]
+  server        安装/修复服务端 (默认交互选模式)
+  client        安装/修复客户端
+  update        比对并自动更新管理脚本 (server 已安装时)
+  uninstall     转发给 conf/uninstall.sh (可继续传 --force/--purge 等)
+选项:
+  --non-interactive | --yes | -y   真正非交互: 不提问、不进面板、不删用户数据
+  --no-panel                       装完不进入管理面板 (仍可交互回答安装问题)
+  --no-share                       不自动调用 share_client.py ensure 装公共分享服务
+  --skip-deps                      跳过依赖安装
+  --log-file FILE                  日志文件 (默认 <安装根>/install.log 或 <客户端根>/install.log)
+  -h | --help                      本帮助
+退出码: 0=成功 / 1=失败 / 2=参数错误
+EOF
+}
+
+# uninstall 直接转发, 不联网、不装依赖、不进入安装流程
+if [[ "${1:-}" == "uninstall" ]]; then
+    shift
+    for _u in "$SRV_ROOT/conf/uninstall.sh" "$PWD/src/conf/uninstall.sh" \
+              "$(dirname "$0")/src/conf/uninstall.sh"; do
+        [[ -f "$_u" ]] && exec bash "$_u" "$@"
+    done
+    err "找不到 uninstall.sh (先安装或在本仓库根运行)"; exit 1
 fi
 
-deps_check || exit 1
-fetch
-frc=$?
-if [[ $frc -ne 0 && $frc -ne 10 ]]; then exit 1; fi
+MODE=""
+LOG_FILE=""
+while (( $# )); do
+    case "$1" in
+        --non-interactive|--yes|-y) NONINTERACTIVE=1; shift ;;
+        --no-panel)   NO_PANEL=1; shift ;;
+        --no-share)   NO_SHARE=1; shift ;;
+        --skip-deps)  SKIP_DEPS=1; shift ;;
+        --log-file)
+            [[ -n "${2:-}" ]] || { err "--log-file 缺少值"; exit 2; }
+            LOG_FILE="$2"; shift 2 ;;
+        -h|--help)    usage; exit 0 ;;
+        server|client|update|1|2|0) MODE="$1"; shift ;;
+        *) err "未知参数: $1"; usage; exit 2 ;;
+    esac
+done
 
-MODE="${1:-}"
+[[ "$MODE" == "0" ]] && exit 0
+
 if [[ -z "$MODE" ]]; then
+    if (( NONINTERACTIVE )); then
+        err "非交互模式必须显式指定 server|client|update (或 uninstall)"
+        exit 2
+    fi
+    if [[ -d /run/systemd/system ]] && systemctl is-active sing-box >/dev/null 2>&1 \
+       && [[ -x "$SRV_ROOT/sing-box.sh" ]]; then
+        [[ -n "$LOG_FILE" ]] || LOG_FILE="$SRV_ROOT/install.log"
+        setup_inst_log "$LOG_FILE"
+        existing; exit $?
+    fi
     clear
     echo -e "${GREEN}sing-box 一键管理${PLAIN}"
     echo "----------------------"
@@ -873,11 +970,44 @@ if [[ -z "$MODE" ]]; then
     echo -e "${GREEN}2.${PLAIN} 客户端 (LAN HTTP/SOCKS + Web UI)"
     echo -e "${GREEN}0.${PLAIN} 退出"
     echo "----------------------"
-    read -r -p "请输入选项 [0-2]: " MODE
+    read -r -p "请输入选项 [0-2]: " MODE || MODE="0"
 fi
 case "$MODE" in
-    1|server) do_server ;;
-    2|client) do_client ;;
-    0) exit 0 ;;
-    *) err "无效选项 $MODE"; exit 1 ;;
+    1) MODE=server ;;
+    2) MODE=client ;;
+esac
+case "$MODE" in
+    server|client|update) ;;
+    *) err "无效选项 $MODE"; exit 2 ;;
+esac
+
+if [[ -z "$LOG_FILE" ]]; then
+    case "$MODE" in
+        client) LOG_FILE="$CLI_ROOT/install.log" ;;
+        *)      LOG_FILE="$SRV_ROOT/install.log" ;;
+    esac
+fi
+setup_inst_log "$LOG_FILE"
+
+if [[ "$MODE" == "update" ]]; then
+    [[ -f "$SRV_ROOT/sing-box.sh" ]] || { err "未安装服务端，无法更新: $SRV_ROOT"; exit 1; }
+    if (( ! SKIP_DEPS )); then deps_check || exit 1; fi
+    rc=0
+    auto_update || rc=$?
+    case "$rc" in
+        0)  ok "更新完成"; exit 0 ;;
+        10) ok "当前已是最新版本"; exit 0 ;;
+        *)  err "更新失败 (exit=$rc)"; exit 1 ;;
+    esac
+fi
+
+if (( ! SKIP_DEPS )); then deps_check || exit 1; fi
+fetch
+frc=$?
+if [[ $frc -ne 0 && $frc -ne 10 ]]; then exit 1; fi
+
+case "$MODE" in
+    server) do_server ;;
+    client) do_client ;;
+    *) err "无效选项 $MODE"; exit 2 ;;
 esac

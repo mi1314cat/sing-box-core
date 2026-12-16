@@ -38,8 +38,9 @@ C_BAD = "\033[31m"
 C_DIM = "\033[2m"
 C_END = "\033[0m"
 
-# 契约 §1.2 钉死的清单与顺序 (vless 必须在第 0 位)
-EXPECTED_PROTOS = ["vless", "trojan", "shadowsocks", "hysteria2", "tuic", "anytls"]
+# 契约 §1.2 钉死的清单与顺序 (vless 必须在第 0 位; 与 PCC 项目清单/终端菜单一致)
+EXPECTED_PROTOS = ["vless", "vmess", "trojan", "shadowsocks", "hysteria2",
+                   "tuic", "anytls", "shadowtls", "naive", "snell", "reality"]
 TEST_ADDR = "198.51.100.10"        # 报告/回执里一律用文档地址, 不写真实 IP
 TEST_DOMAIN = "check.example.com"
 # 由协议模块自己读的字段(其余字段属于 lib.sh 的公共问答)
@@ -49,6 +50,8 @@ PROTO_LOCAL_FIELDS = {
     "up_mbps", "down_mbps", "masquerade_type", "masquerade_url",
     "masquerade_dir", "masquerade_content", "masquerade_status",
     "padding", "idle_check", "idle_timeout", "min_idle",
+    "version", "psk", "obfs_mode", "obfs_host", "mode", "reuse",
+    "dest", "dest_port",
 }
 # flow 的守卫在 lib.sh 的 sb_ask_flow 里(不在协议模块), 所以不列进上面这张表。
 
@@ -317,7 +320,8 @@ def check_proto(root, kctl, binpath, proto, port, kt, verbose, color_on, held):
     if extra or lack:
         bad("effective", "与 schema 字段表不一致: 多 %s / 缺 %s" % (extra, lack))
     used = data.get("used_defaults") or []
-    unknown_used = [k for k in used if k not in names and k not in ("uuid", "password")]
+    generated = {"uuid", "password", "username", "psk", "reality_keypair"}
+    unknown_used = [k for k in used if k not in names and k not in generated]
     if unknown_used:
         bad("used_defaults", "出现非字段名: %s" % unknown_used)
     ok("effective", "字段集合与 used_defaults 自洽")
@@ -383,7 +387,7 @@ def main():
     ap = argparse.ArgumentParser(add_help=True)
     ap.add_argument("--root", default="")
     ap.add_argument("--kctl", default="")
-    ap.add_argument("--ports", default="30500-30505")
+    ap.add_argument("--ports", default="30500-30520")
     ap.add_argument("--protos", default="")
     ap.add_argument("--kernel", default="auto", choices=["auto", "service", "child"])
     ap.add_argument("--keep", action="store_true",

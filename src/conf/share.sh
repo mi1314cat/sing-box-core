@@ -50,9 +50,34 @@ sb_share_ensure() {
 _sb_share_api() { python3 "$SHARE_CLIENT" "$@"; }
 
 # 列出 SB 自己的分享 (JSON 数组, 创建时间倒序)。可选按 type 过滤。
+#
+# ★ provider=sing-box 只是命名空间; PCC 也在同一个 provider 下建分享。
+#   所有权看 meta.owner: owner=="sing-box" (新) 或 owner 缺失且 meta.tag
+#   非空 (SB 旧记录)。PCC 记录 owner=="pcc"/无 tag, 一律跳过 —— 刷新、
+#   吊销 tag、重建旧 token 都不会碰到 PCC 建的分享。
 _sb_share_list() {
-    if [[ -n "${1:-}" ]]; then _sb_share_api list --type "$1" 2>/dev/null
-    else _sb_share_api list 2>/dev/null; fi
+    local raw
+    if [[ -n "${1:-}" ]]; then raw=$(_sb_share_api list --type "$1" 2>/dev/null)
+    else raw=$(_sb_share_api list 2>/dev/null); fi
+    [[ -z "$raw" ]] && return 0
+    printf '%s' "$raw" | python3 -c '
+import sys, json
+raw = sys.stdin.read()
+if not raw.strip():
+    raise SystemExit(0)
+try:
+    recs = json.loads(raw)
+except Exception:
+    sys.stdout.write(raw); raise SystemExit(0)
+out = []
+for r in recs:
+    m = r.get("meta") or {}
+    owner = str(m.get("owner") or "")
+    tag = str(m.get("tag") or "")
+    if owner == "sing-box" or (not owner and tag):
+        out.append(r)
+print(json.dumps(out, ensure_ascii=False))
+' 2>/dev/null
 }
 
 # 挑一条分享: 支持 编号 / token / token 前缀 / tag。
@@ -286,7 +311,7 @@ for r in recs:
     fi
     local ttl_s=0; [[ "$ttl" -gt 0 ]] && ttl_s=$((ttl * 3600))
     rec=$(_sb_share_api create --type node --content-file "$tmp" --ttl "$ttl_s" \
-            --max-uses "$max_uses" --meta "{\"tag\":\"$tag\"}" 2>/dev/null)
+            --max-uses "$max_uses" --meta "{\"tag\":\"$tag\",\"owner\":\"sing-box\"}" 2>/dev/null)
     rm -f "$tmp"
     token=$(printf '%s' "$rec" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("token",""))' 2>/dev/null)
     [[ -n "$token" ]] || { print_error "公共服务创建分享失败"; return 1; }
@@ -312,7 +337,15 @@ for r in recs:
 # YAML 也必须进 share_refresh_all: 节点增删后由 regen-aggregate 统一刷新,
 # 否则 token 里冻结的是旧节点, M 端永远看不到新节点。
 # ==============================================================
-SB_YAML_SHARE_TAG="mihomo-all"
+# ★ 这个 tag 以前叫 "mihomo-all", 与 PCC 的四内核聚合通道/provider 同名
+#   (provider 不同所以不是同一个键, 但排障/UI 上极易混淆)。新记录改用
+#   "sb-mihomo-all"; 旧记录仍按 legacy tag 识别并刷新 (不丢已有链接).
+SB_YAML_SHARE_TAG="sb-mihomo-all"
+SB_YAML_SHARE_TAG_LEGACY="mihomo-all"
+
+_sb_is_yaml_share_tag() { # <tag>
+    [[ "${1:-}" == "$SB_YAML_SHARE_TAG" || "${1:-}" == "$SB_YAML_SHARE_TAG_LEGACY" ]]
+}
 
 # 生成全量 mihomo YAML (proxies + PROXY/AUTO 组), 数据源是 out/sb_client-*.json
 _sb_gen_merged_yaml() { # <输出 yaml>
@@ -355,7 +388,8 @@ for r in recs:
 
     local ttl_s=0 rec token url meta
     [[ "$ttl" -gt 0 ]] && ttl_s=$((ttl * 3600))
-    meta=$(jq -cn --arg t "$tag" --arg k "$kind" '{tag:$t} + (if $k != "" then {kind:$k} else {} end)') || return 1
+    meta=$(jq -cn --arg t "$tag" --arg k "$kind" \
+        '{tag:$t, owner:"sing-box"} + (if $k != "" then {kind:$k} else {} end)') || return 1
     rec=$(_sb_share_api create --type "$type" --content-file "$file" --content-type "$ctype" \
             --ttl "$ttl_s" --max-uses "$max_uses" --meta "$meta" 2>/dev/null)
     token=$(printf '%s' "$rec" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("token",""))' 2>/dev/null)
@@ -391,7 +425,7 @@ _sb_share_content_file() { # <tag> <输出文件>  0=成功
     local tag="$1" out="$2" src="$SB_OUT_DIR/sb_client-$tag.json"
     # mihomo 全量 YAML 不是 sb_client-<tag>.json, 每次刷新时重新生成 ——
     # 否则 share_refresh_all 会把它当成"节点已删"直接下架。
-    if [[ "$tag" == "$SB_YAML_SHARE_TAG" ]]; then
+    if _sb_is_yaml_share_tag "$tag"; then
         _sb_gen_merged_yaml "$out" || return 1
         grep -q '^proxies:' "$out" 2>/dev/null
         return $?
@@ -657,24 +691,18 @@ toggle_share() {
 }
 
 regen_share() {
-    # 公共服务的 token 就是主键, 没有"改名"这种操作 ——
-    # 语义上用「建新的 + 删旧的」等价实现: 旧链接立刻失效, 新链接可用。
-    # 内容/范围/次数上限/有效期全部照搬。
+    # 公共服务现在有原子 rotate: 原地换 token, 内容/meta/TTL/次数/已用次数
+    # 原样保留, 旧链接立刻 404。旧的"先删再按 tag 重建"会丢失 expires_at /
+    # used_count, 且在两次调用之间出现空窗; 旧实现还先 GET content (单条元数据
+    # 不给 content) + 按 ttl=0 重建, 可能把链接变成永久。
     local tok; tok=$(meta_file_for "$1")
     [[ -z "$tok" ]] && { print_error "token|tag|编号 不存在: $1"; return 1; }
-    local rec tag maxu
-    rec=$(_sb_share_api get --token "$tok" 2>/dev/null)
-    tag=$(printf '%s' "$rec" | python3 -c 'import sys,json;print((json.load(sys.stdin).get("meta") or {}).get("tag",""))' 2>/dev/null)
-    maxu=$(printf '%s' "$rec" | python3 -c 'import sys,json;print(int(json.load(sys.stdin).get("max_uses",1)))' 2>/dev/null)
-    [[ -n "$tag" ]] || { print_error "读不到该分享的 tag"; return 1; }
-    _sb_share_api delete --token "$tok" >/dev/null 2>&1
-    # YAML 全量分享的内容不是 sb_client-<tag>.json, 必须走 YAML 生成路径,
-    # 否则 create_share 会报"找不到客户端配置"。
-    if [[ "$tag" == "$SB_YAML_SHARE_TAG" ]]; then
-        create_all_yaml_share "${2:-${maxu:-2}}" "${3:-24}"
-        return $?
-    fi
-    create_share "$tag" "${2:-${maxu:-1}}" "${3:-24}"
+    local new
+    new=$(_sb_share_api rotate --token "$tok" 2>/dev/null \
+          | python3 -c 'import sys,json;print(json.load(sys.stdin).get("token",""))' 2>/dev/null)
+    [[ -n "$new" ]] || { print_error "重新生成 token 失败 (公共服务需要支持 /rotate)"; return 1; }
+    print_ok "已重新生成 token"
+    printf '  旧: %s\n  新: %s\n' "$tok" "$new"
 }
 
 

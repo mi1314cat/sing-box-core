@@ -132,36 +132,49 @@ add_config() {
     listen_ip=$(ask_listen_addr)
     listen_port=$(safe_read_port)
 
-    choice=$(safe_read "Snell 协议版本 [1=v5 (HTTP obfs; 客户端 version=4) 2=v6 (流量整形)]" "1")
+    # 非交互 (SB_ARG_VERSION): 5|6; 交互菜单仍用 1/2
+    choice=$(sb_arg VERSION || safe_read "Snell 协议版本 [1=v5 (HTTP obfs; 客户端 version=4) 2=v6 (流量整形)]" "1")
     case "$(clean_input "$choice")" in
-        2) ver=6 ;;
-        *) ver=5 ;;
+        2|6) ver=6 ;;
+        1|5|"") ver=5 ;;
+        *) print_error "Snell 协议版本只接受 5|6"; return 1 ;;
     esac
 
-    psk=$(safe_read "PSK 预共享密钥 (回车=随机 24 位; v6 需 12-255 字节)" "$(snell_rand_psk)")
+    psk=$(sb_arg PSK || safe_read "PSK 预共享密钥 (回车=随机 24 位; v6 需 12-255 字节)" "$(snell_rand_psk)")
     psk=$(clean_input "$psk")
     [[ -n "$psk" ]] || psk=$(snell_rand_psk)
     snell_psk_ok "$ver" "$psk" || return 1
 
     obfs="none"; mode="default"; obfs_host="$SNELL_OBFS_HOST_DEFAULT"
     if [[ "$ver" == "5" ]]; then
-        choice=$(safe_read "obfs 混淆 [1=none 2=http (伪装成 HTTP 流量)]" "1")
-        [[ "$(clean_input "$choice")" == "2" ]] && obfs="http"
+        # 非交互 (SB_ARG_OBFS_MODE): none|http
+        choice=$(sb_arg OBFS_MODE || safe_read "obfs 混淆 [1=none 2=http (伪装成 HTTP 流量)]" "1")
+        case "$(clean_input "$choice")" in
+            2|http) obfs="http" ;;
+            1|none|"") obfs="none" ;;
+            *) print_error "obfs_mode 只接受 none|http"; return 1 ;;
+        esac
         if [[ "$obfs" == "http" ]]; then
-            obfs_host=$(safe_read "客户端 obfs Host 头 (服务端不校验, 建议常见大站)" "$SNELL_OBFS_HOST_DEFAULT")
+            obfs_host=$(sb_arg OBFS_HOST || safe_read "客户端 obfs Host 头 (服务端不校验, 建议常见大站)" "$SNELL_OBFS_HOST_DEFAULT")
             obfs_host=$(clean_input "$obfs_host")
             [[ -n "$obfs_host" ]] || obfs_host="$SNELL_OBFS_HOST_DEFAULT"
         fi
     else
-        choice=$(safe_read "v6 流量整形 mode [1=default 2=unshaped 3=unsafe-raw]" "1")
+        # 非交互 (SB_ARG_MODE): default|unshaped|unsafe-raw
+        choice=$(sb_arg MODE || safe_read "v6 流量整形 mode [1=default 2=unshaped 3=unsafe-raw]" "1")
         case "$(clean_input "$choice")" in
-            2) mode="unshaped" ;;
-            3) mode="unsafe-raw" ;;
-            *) mode="default" ;;
+            2|unshaped) mode="unshaped" ;;
+            3|unsafe-raw) mode="unsafe-raw" ;;
+            1|default|"") mode="default" ;;
+            *) print_error "mode 只接受 default|unshaped|unsafe-raw"; return 1 ;;
         esac
     fi
 
-    multi=$(safe_read "启用多用户 users[] (每个客户端一个 userkey)? [y/N]" "n")
+    if [[ -n "${SB_NO_NAME_PROMPT:-}" ]]; then
+        multi="n"
+    else
+        multi=$(safe_read "启用多用户 users[] (每个客户端一个 userkey)? [y/N]" "n")
+    fi
     uname=""; ukey=""; users_json='[]'
     if [[ "$(clean_input "$multi")" =~ ^[yY] ]]; then
         uname=$(safe_read "用户名称 (日志里显示, 可空)" "user")
@@ -171,19 +184,31 @@ add_config() {
         users_json=$(jq -n --arg n "$uname" --arg k "$ukey" '[{name: $n, userkey: $k}]')
     fi
 
+    # 节点名前缀: 必须在 tag 写进配置之前拿到
+    sb_ask_server_name_hook
     idx=$(get_next_index "$PROTO"); file="$SB_CONFIG_DIR/$PROTO-$idx.json"
     def_tag="${PROTO}${idx}$(tag_form_suffix plain "${SB_PRESET_TAG:-}")"
-    custom=$(safe_read "节点名称 (回车=自动 $def_tag)" "$def_tag")
+    def_tag=$(sb_tag_prefixed "$def_tag")
+    if [[ -n "${SB_NO_NAME_PROMPT:-}" ]]; then
+        custom="$def_tag"
+    else
+        custom=$(safe_read "节点名称 (回车=自动 $def_tag)" "$def_tag")
+    fi
     custom=$(clean_input "$custom"); [[ -n "$custom" ]] || custom="$def_tag"
     tag=$(snell_sanitize_tag "$custom")
+    # 用户自定义名称也要带服务器前缀 (已带同一前缀不重复)
+    tag=$(sb_tag_prefixed "$tag")
     [[ -n "$tag" ]] || { print_error "节点名称无效 (只允许 A-Za-z0-9._-)"; return 1; }
     if snell_tag_used "$tag"; then
         print_error "节点名称 $tag 已被其它节点占用, 请换一个"
         return 1
     fi
 
-    reuse=$(safe_read "客户端启用连接复用 reuse? [y/N]" "n")
-    [[ "$(clean_input "$reuse")" =~ ^[yY] ]] && reuse=true || reuse=false
+    reuse=$(sb_arg REUSE || safe_read "客户端启用连接复用 reuse? [y/N]" "n")
+    case "$(clean_input "$reuse")" in
+        1|y|Y|yes|true|on) reuse=true ;;
+        *) reuse=false ;;
+    esac
 
     local json
     json=$(snell_inbound_json "$tag" "$listen_ip" "$listen_port" "$ver" "$psk" "$obfs" "$mode" "$users_json") || return 1
