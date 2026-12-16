@@ -1841,8 +1841,8 @@ SB_PRESETS=(
         "shadowsocks|ss-web|① 网页党 (省资源)|无|web||无|网页浏览; 单连接流数压到 1, 内存占用最低|网页|"
     "shadowsocks|ss-video|② 视频党 (均衡)|无|video||无|默认档; 看视频 + 日常网页都够用|视频|"
     "shadowsocks|ss-dl|③ 下载党 (高吞吐)|无|download||无|大文件/长连接; 单连接多流并行|下载|"
-    "hysteria2|h2-default|① 推荐默认|无|无||真证书|Hysteria2 参数已是最优默认 (BBR + Salamander)|默认|"
-    "hysteria2|h2-ech|② TLS + 内核 ECH|无|无||真证书|内核 ECH 加密 ClientHello, 隐藏真实 SNI (仅 sing-box 客户端)|TLS+ECH|ech"
+    "hysteria2|h2-default|① 推荐默认|无|无||真证书|Hysteria2 参数已是最优默认 (BBR + Salamander)|默认|obfs"
+    "hysteria2|h2-ech|② TLS + 内核 ECH|无|无||真证书|内核 ECH 加密 ClientHello, 隐藏真实 SNI (仅 sing-box 客户端)|TLS+ECH|obfs,ech"
     "tuic|tuic-default|① 推荐默认|无|无||真证书|TUIC 参数已是最优默认 (BBR + Salamander)|默认|"
     "tuic|tuic-ech|② TLS + 内核 ECH|无|无||真证书|内核 ECH 加密 ClientHello, 隐藏真实 SNI (仅 sing-box 客户端)|TLS+ECH|ech"
     "naive|naive-self|① 自签 + 伪装域名 (推荐)|无|无||selfsign|默认走这条: 一路回车就能建出来, 不需要先备好 crt/key|自签|"
@@ -1930,7 +1930,7 @@ sb_preset_label() {
 sb_preset_apply() {
     local proto="$1" idx="$2" tr mux flow cert tag extra row_get
     SB_PRESET_TR=""; SB_PRESET_MUX=""; SB_PRESET_FLOW=""; SB_PRESET_CERT=""
-    SB_PRESET_TAG=""; SB_PRESET_ECH=0; SB_PRESET_PAD=0; SB_PRESET_CDN=0
+    SB_PRESET_TAG=""; SB_PRESET_ECH=0; SB_PRESET_PAD=0; SB_PRESET_CDN=0; SB_PRESET_OBFS=0
     # 不能用 read 拆: 表里空字段是 "| |" 这种连续分隔符, 而 read 按 IFS
     # 折叠连续空白 —— 空列会被整个吞掉, 后面所有字段左移一位
     # (曾导致 vmess/trojan/anytls 把 "reality" 读成 flow, CERT 永远空,
@@ -1960,9 +1960,10 @@ sb_preset_apply() {
     [[ "$mux" == "off" ]] && SB_PRESET_MUX=""
     # 方案标识写进节点名 —— 用户在客户端列表里只能看到名字, 这是唯一的区分线索
     SB_PRESET_TAG="$tag"
-    SB_PRESET_ECH=0; SB_PRESET_PAD=0; SB_PRESET_CDN=0
+    SB_PRESET_ECH=0; SB_PRESET_PAD=0; SB_PRESET_CDN=0; SB_PRESET_OBFS=0
     [[ "$extra" == *ech* ]] && SB_PRESET_ECH=1
     [[ "$extra" == *pad* ]] && SB_PRESET_PAD=1
+    [[ "$extra" == *obfs* ]] && SB_PRESET_OBFS=1
     # 标签里带 CDN 的方案 (走 Cloudflare 回源)
     [[ "$tag" == *CDN* ]] && SB_PRESET_CDN=1
     # ECH 有两条路, 别用"必须 CDN"把其中一条堵死:
@@ -2033,6 +2034,10 @@ sb_preset_fill_args() { # <协议>
     if [[ "${SB_PRESET_ECH:-0}" == "1" ]] && ! sb_arg ECH >/dev/null; then
         SB_ARG_ECH=1
     fi
+    # HY2 的 salamander 混淆: 预置 extra 带 obfs → 开混淆（密码留空仍由内核随机生成）
+    if [[ "${SB_PRESET_OBFS:-0}" == "1" ]] && ! sb_arg OBFS >/dev/null; then
+        SB_ARG_OBFS=1
+    fi
     # 接入方式: 预置标签带 CDN 的走 cdn（监听 0.0.0.0 供 Cloudflare 回源）。
     # 不默认 cdn-nginx —— 内核不假设本机有 Nginx；要 nginx 终结 TLS 的由
     # 调用方（install-preset.sh --cdn nginx）自己决定并落地。
@@ -2048,7 +2053,7 @@ sb_preset_fill_args() { # <协议>
 sb_ask_preset() { # <协议> [菜单标题]
     local proto="$1" title="${2:-预置方案}"
     SB_PRESET_TR=""; SB_PRESET_MUX=""; SB_PRESET_FLOW=""; SB_PRESET_CERT=""
-    SB_PRESET_TAG=""; SB_PRESET_ECH=0; SB_PRESET_PAD=0; SB_PRESET_CDN=0
+    SB_PRESET_TAG=""; SB_PRESET_ECH=0; SB_PRESET_PAD=0; SB_PRESET_CDN=0; SB_PRESET_OBFS=0
     # 每个节点都要从干净的状态起算, 否则批量或连开时会把上一个节点的选择
     # 带过来 (SB_ECH_ON / SB_TAG_FORM 都是全局变量)
     SB_ECH_ON=0; SB_ECH_MODE=""; SB_TAG_FORM=""; SB_TAG_EXTRA=""

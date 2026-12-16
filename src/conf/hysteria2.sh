@@ -160,8 +160,18 @@ add_config() {
     # 端口跳跃: 交互问, 批量读 SB_BATCH_HOP (空=不开)。
     # 之前这两问 (跳跃 + obfs) 只在交互路径存在, 批量生成 (stdin 是 /dev/null)
     # 永远拿到空值 -> 等于恒定关闭, 用户在批量里根本选不到。
-    local yn hop=""
-    if [[ -n "${SB_BATCH:-}" ]]; then
+    local yn hop="" _hop_ni=0
+    # ---- 非交互层 (SB_ARG_HOP) ----
+    # 格式 `起-止`（与分享链接 mport 相同；客户端产物里再转成 `起:止`）。
+    # 与批量入口 SB_BATCH_HOP 并存，但 SB_ARG_* 优先（机器接口是显式调用方）。
+    if sb_arg HOP >/dev/null; then
+        _hop_ni=1
+        hop=$(clean_input "$(sb_arg HOP)")
+        case "$hop" in
+            ""|none|off|0) hop=""; yn=n ;;
+            *) yn=y ;;
+        esac
+    elif [[ -n "${SB_BATCH:-}" ]]; then
         hop="${SB_BATCH_HOP:-}"
         [[ -n "$hop" ]] && yn=y || yn=n
     else
@@ -171,34 +181,54 @@ add_config() {
         # 批量下 SB_BATCH_HOP 已经在上面赋过值, 这里不能再走 safe_read ——
         # SB_BATCH 模式下 safe_read 直接返回默认值且不消费输入, 会把用户
         # 选的跳跃范围覆盖成 30000-31000。
-        if [[ -n "${SB_BATCH:-}" ]]; then
+        if (( _hop_ni )); then
+            hop=$(clean_input "$hop")
+            [[ -n "$hop" ]] || hop="30000-31000"
+        elif [[ -n "${SB_BATCH:-}" ]]; then
             hop=$(clean_input "$hop")
             [[ -z "$hop" ]] && hop="30000-31000"
         else
             hop=$(clean_input "$(safe_read "跳跃范围 (如 30000-31000)" "30000-31000")")
         fi
-        if [[ "$hop" =~ ^[0-9]+-[0-9]+$ ]]; then
+        if [[ ! "$hop" =~ ^[0-9]+-[0-9]+$ ]]; then
+            if (( _hop_ni )); then
+                print_error "SB_ARG_HOP 非法: $hop（格式 起-止，如 30000-31000）"; return 1
+            fi
+            print_warn "范围格式错误，未开启跳跃"; hop=""
+        else
             local s="${hop%-*}" e="${hop#*-}"
-            # 建节点前先清掉**同跳跃范围的旧 DNAT 规则**。
-            # 否则每建一个节点就多一条指向不同 --to-ports 的规则, 而它们匹配
-            # 的是同一个 dport 范围 —— 客户端往跳跃端口发包时 netfilter 取第一
-            # 条匹配的规则改道, 包被送到**上一个**节点的真实端口。表现是: 配置
-            # 全对、服务端在监听、日志里一条连接都没有, 只有开了跳跃的 HY2
-            # 100% 连不通 (实测踩过: 连开 4 个节点后其他节点都正常)。
-            while iptables -t nat -C PREROUTING -p udp --dport "$s:$e" -j REDIRECT 2>/dev/null; do
-                local _l1
-                _l1=$(iptables -t nat -S PREROUTING 2>/dev/null | grep -- "--dport $s:$e -j REDIRECT" | head -1 | sed 's/^-A //')
-                [[ -z "$_l1" ]] && break
-                iptables -t nat -D $_l1 2>/dev/null || break
-            done
-            while iptables -t nat -C OUTPUT -p udp --dport "$s:$e" -j REDIRECT 2>/dev/null; do
-                local _l2
-                _l2=$(iptables -t nat -S OUTPUT 2>/dev/null | grep -- "--dport $s:$e -j REDIRECT" | head -1 | sed 's/^-A //')
-                [[ -z "$_l2" ]] && break
-                iptables -t nat -D $_l2 2>/dev/null || break
-            done
-            if command -v iptables >/dev/null && ! iptables -C INPUT -p udp --dport "$s:$e" -j ACCEPT 2>/dev/null; then
-                # 吸附到 DNAT
+            if (( 10#$s < 1 || 10#$e > 65535 || 10#$s > 10#$e )); then
+                if (( _hop_ni )); then
+                    print_error "SB_ARG_HOP 非法: $hop（起止端口须在 1-65535 且 起<=止）"; return 1
+                fi
+                print_warn "范围非法（起止端口须在 1-65535 且 起<=止），未开启跳跃"; hop=""
+            else
+                # 端口跳跃依赖 iptables；缺了直接失败（交互/机器接口一致），
+                # 不再产出一个"客户端在跳、服务端没规则"的假成功节点。
+                if ! command -v iptables >/dev/null 2>&1; then
+                    print_error "端口跳跃需要 iptables，本机未找到"; return 1
+                fi
+                # 建节点前先清掉**同跳跃范围的旧 DNAT 规则**。
+                # 否则每建一个节点就多一条指向不同 --to-ports 的规则, 而它们匹配
+                # 的是同一个 dport 范围 —— 客户端往跳跃端口发包时 netfilter 取第一
+                # 条匹配的规则改道, 包被送到**上一个**节点的真实端口。表现是: 配置
+                # 全对、服务端在监听、日志里一条连接都没有, 只有开了跳跃的 HY2
+                # 100% 连不通 (实测踩过: 连开 4 个节点后其他节点都正常)。
+                while iptables -t nat -C PREROUTING -p udp --dport "$s:$e" -j REDIRECT 2>/dev/null; do
+                    local _l1
+                    _l1=$(iptables -t nat -S PREROUTING 2>/dev/null | grep -- "--dport $s:$e -j REDIRECT" | head -1 | sed 's/^-A //')
+                    [[ -z "$_l1" ]] && break
+                    iptables -t nat -D $_l1 2>/dev/null || break
+                done
+                while iptables -t nat -C OUTPUT -p udp --dport "$s:$e" -j REDIRECT 2>/dev/null; do
+                    local _l2
+                    _l2=$(iptables -t nat -S OUTPUT 2>/dev/null | grep -- "--dport $s:$e -j REDIRECT" | head -1 | sed 's/^-A //')
+                    [[ -z "$_l2" ]] && break
+                    iptables -t nat -D $_l2 2>/dev/null || break
+                done
+                # 吸附到 DNAT。旧写法把这一整段包在 `! iptables -C INPUT ...`
+                # 里面 —— 只要 INPUT 已放行就跳过 PREROUTING 规则，属于假成功；
+                # 这里独立判断 NAT 表本身。
                 if iptables -t nat -C PREROUTING -p udp --dport "$s:$e" -j REDIRECT --to-ports "$listen_port" 2>/dev/null; then
                     print_warn "范围已存在规则"
                 else
@@ -207,21 +237,22 @@ add_config() {
                         iptables -t nat -A OUTPUT -p udp --dport "$s:$e" -j REDIRECT --to-ports "$listen_port" 2>/dev/null
                     print_ok "端口跳跃 DNAT 已添加: $hop -> $listen_port"
                 fi
+                # 防火墙放行整个跳跃范围。ufw 开着 INPUT DROP 时, DNAT 规则
+                # 装上了但端口没放行 = 客户端照样连不上 —— 实测踩过: 规则齐全、
+                # 服务端监听正常, 客户端就是 timeout, 因为 ufw 把包丢了。
+                # 这里只**增加**跳跃范围的放行规则, 不动其他规则。
+                if command -v ufw >/dev/null 2>&1 && [[ "$(ufw status 2>/dev/null | head -1)" == "Status: active" ]]; then
+                    # ufw 支持 "起始:终止" 一条规则覆盖整个范围
+                    ufw allow "$s:$e/udp" >/dev/null 2>&1 \
+                        && print_ok "防火墙已放行 UDP $s:$e" \
+                        || print_warn "防火墙放行失败 ($s:$e), 需手动: ufw allow $s:$e/udp"
+                else
+                    print_info "ufw 未启用, 无需放行跳跃端口"
+                fi
+                if (( _hop_ni )) && ! iptables -t nat -C PREROUTING -p udp --dport "$s:$e" -j REDIRECT --to-ports "$listen_port" 2>/dev/null; then
+                    print_error "SB_ARG_HOP 的 DNAT 规则未能生效（检查 root/iptables 权限）"; return 1
+                fi
             fi
-            # 防火墙放行整个跳跃范围。ufw 开着 INPUT DROP 时, DNAT 规则
-            # 装上了但端口没放行 = 客户端照样连不上 —— 实测踩过: 规则齐全、
-            # 服务端监听正常, 客户端就是 timeout, 因为 ufw 把包丢了。
-            # 这里只**增加**跳跃范围的放行规则, 不动其他规则。
-            if command -v ufw >/dev/null 2>&1 && [[ "$(ufw status 2>/dev/null | head -1)" == "Status: active" ]]; then
-                # ufw 支持 "起始:终止" 一条规则覆盖整个范围
-                ufw allow "$s:$e/udp" >/dev/null 2>&1 \
-                    && print_ok "防火墙已放行 UDP $s:$e" \
-                    || print_warn "防火墙放行失败 ($s:$e), 需手动: ufw allow $s:$e/udp"
-            else
-                print_info "ufw 未启用, 无需放行跳跃端口"
-            fi
-        else
-            print_warn "范围格式错误，未开启跳跃"; hop=""
         fi
     fi
 
@@ -235,11 +266,30 @@ add_config() {
     # 这三个协议只走直连, 没有 CDN 在中间终结 TLS, 所以固定 direct。
     sb_ask_ech "$CERT_DOMAIN" direct || return 1
     local password="" mask="none"
-    local oyn
+    local oyn obfs_pw_given=""
+    # ---- 非交互层 (SB_ARG_OBFS_PASSWORD) ----
+    # 用户想固定密码时给这个；不给但开了混淆 = 内核随机生成 24 位 hex（原行为）。
+    # 只收 URL 安全字符：密码会原样写进 JSON 与分享链接的 query，含 &/#/" 会
+    # 破坏链接或配置。字符集收窄是有意的，宁可拒绝也不生成坏产物。
+    if obfs_pw_given=$(sb_arg OBFS_PASSWORD); then
+        obfs_pw_given=$(clean_input "$obfs_pw_given")
+        [[ -n "$obfs_pw_given" ]] || { print_error "SB_ARG_OBFS_PASSWORD 为空"; return 1; }
+        [[ "$obfs_pw_given" =~ ^[A-Za-z0-9._~-]{1,128}$ ]] || {
+            print_error "SB_ARG_OBFS_PASSWORD 只允许 URL 安全字符 A-Za-z0-9._~-（1-128 字符）"; return 1; }
+    fi
     # ---- 非交互层 (SB_ARG_OBFS) ----
     # 有值就直接定, 不打印菜单也不读 stdin; 未设置时下面的交互路径逐字不变。
-    # 非交互**只能开掩码密码由内核随机生成**这一支 —— 那是本模块唯一实现的 salamander 形态。
-    if sb_arg OBFS >/dev/null; then
+    if [[ -n "$obfs_pw_given" ]]; then
+        # 密码就是"要开混淆"的意图；显式给 OBFS=0 是冲突，直接拒而不是静默丢密码。
+        if sb_arg OBFS >/dev/null; then
+            case "$(sb_arg OBFS)" in
+                0|off|false|no) print_error "SB_ARG_OBFS_PASSWORD 与 SB_ARG_OBFS=0 冲突"; return 1 ;;
+                1|on|true|yes) ;;
+                *) print_error "SB_ARG_OBFS 非法: $(sb_arg OBFS) (布尔: 1/0)"; return 1 ;;
+            esac
+        fi
+        oyn=y
+    elif sb_arg OBFS >/dev/null; then
         case "$(sb_arg OBFS)" in
             1|on|true|yes) oyn=y ;;
             0|off|false|no) oyn=n ;;
@@ -252,9 +302,72 @@ add_config() {
         read -r -p "是否启用 obfs 混淆? [y/N]: " oyn
     fi
     if [[ "$(clean_input "${oyn:-}")" =~ ^[yY] ]]; then
-        mask=$(openssl rand -hex 12)
-        print_ok "obfs password: $mask"
+        if [[ -n "$obfs_pw_given" ]]; then
+            mask="$obfs_pw_given"
+            print_ok "obfs password: (调用方已指定，不回显)"
+        else
+            mask=$(openssl rand -hex 12)
+            print_ok "obfs password: $mask"
+        fi
     fi
+
+    # ---- masquerade (可选伪装站) ----
+    # 内核 1.14 的 masquerade 是**扁平对象**（实测 check 过的形状）:
+    #   proxy : {"type":"proxy","url":"https://...","rewrite_host":true}
+    #   file  : {"type":"file","directory":"/path"}
+    #   string: {"type":"string","content":"...","status_code":200}
+    # 只在非交互层暴露（SB_ARG_MASQUERADE_*），不新增终端提问，避免打乱既有问答顺序。
+    local masq_type="" masq_url="" masq_dir="" masq_content="" masq_status="200"
+    if sb_arg MASQUERADE_TYPE >/dev/null; then
+        masq_type=$(clean_input "$(sb_arg MASQUERADE_TYPE)")
+        case "$masq_type" in
+            ""|off|none|0) masq_type="" ;;
+            proxy|file|string) ;;
+            *) print_error "SB_ARG_MASQUERADE_TYPE 非法: $masq_type (off|proxy|file|string)"; return 1 ;;
+        esac
+    fi
+    sb_arg MASQUERADE_URL     >/dev/null && masq_url=$(clean_input "$(sb_arg MASQUERADE_URL)")
+    sb_arg MASQUERADE_DIR     >/dev/null && masq_dir=$(clean_input "$(sb_arg MASQUERADE_DIR)")
+    sb_arg MASQUERADE_CONTENT >/dev/null && masq_content=$(clean_input "$(sb_arg MASQUERADE_CONTENT)")
+    sb_arg MASQUERADE_STATUS  >/dev/null && masq_status=$(clean_input "$(sb_arg MASQUERADE_STATUS)")
+    if [[ -z "$masq_type" ]]; then
+        if [[ -n "$masq_url" ]]; then
+            masq_type=proxy
+        elif [[ -n "$masq_dir" ]]; then
+            masq_type=file
+        elif [[ -n "$masq_content" || "$masq_status" != "200" ]]; then
+            masq_type=string
+        fi
+    fi
+    case "$masq_type" in
+        proxy)
+            [[ -n "$masq_url" ]] || { print_error "masquerade_type=proxy 需要 masquerade_url"; return 1; }
+            [[ "$masq_url" =~ ^https?://[^[:space:]\"\\]+$ ]] || {
+                print_error "SB_ARG_MASQUERADE_URL 只接受 http(s) URL"; return 1; }
+            [[ -z "$masq_dir$masq_content" ]] || {
+                print_error "masquerade_type=proxy 不能同时给 file/string 字段"; return 1; }
+            ;;
+        file)
+            [[ -n "$masq_dir" ]] || { print_error "masquerade_type=file 需要 masquerade_dir"; return 1; }
+            [[ -d "$masq_dir" ]] || { print_error "SB_ARG_MASQUERADE_DIR 不是目录: $masq_dir"; return 1; }
+            [[ -z "$masq_url$masq_content" ]] || {
+                print_error "masquerade_type=file 不能同时给 proxy/string 字段"; return 1; }
+            ;;
+        string)
+            [[ -n "$masq_content" ]] || { print_error "masquerade_type=string 需要 masquerade_content"; return 1; }
+            [[ "$masq_status" =~ ^[0-9]+$ ]] || { print_error "SB_ARG_MASQUERADE_STATUS 必须是整数"; return 1; }
+            (( 10#$masq_status >= 100 && 10#$masq_status <= 599 )) || {
+                print_error "SB_ARG_MASQUERADE_STATUS 范围 100-599: $masq_status"; return 1; }
+            masq_status="$((10#$masq_status))"
+            [[ -z "$masq_url$masq_dir" ]] || {
+                print_error "masquerade_type=string 不能同时给 proxy/file 字段"; return 1; }
+            ;;
+        "")
+            if [[ -n "$masq_url$masq_dir$masq_content" || "$masq_status" != "200" ]]; then
+                print_error "masquerade_type=off 但给了 masquerade 子字段"; return 1
+            fi
+            ;;
+    esac
     local auth; auth=$(openssl rand -hex 16)
 
     # ---- 带宽提示 (Mbps): 默认 60 / 200 (用户偏好: 上行 60, 下行 150~200) ----
@@ -351,6 +464,18 @@ EOF
     if [[ "$mask" == "none" ]]; then
         json=$(echo "$json" | jq 'del(.inbounds[0].obfs)')
     fi
+    # masquerade: 用 jq 构造，内容里的引号/换行由 jq 转义（不拼字符串）。
+    case "$masq_type" in
+        proxy)
+            json=$(echo "$json" | jq --arg u "$masq_url" \
+                '.inbounds[0].masquerade = {type:"proxy", url:$u, rewrite_host:true}') ;;
+        file)
+            json=$(echo "$json" | jq --arg d "$masq_dir" \
+                '.inbounds[0].masquerade = {type:"file", directory:$d}') ;;
+        string)
+            json=$(echo "$json" | jq --arg c "$masq_content" --argjson st "$masq_status" \
+                '.inbounds[0].masquerade = {type:"string", content:$c, status_code:$st}') ;;
+    esac
     # hysteria2 是 QUIC/UDP 协议: 监听 "::" 时回包源地址由路由表决定, 多 IPv6
     # 地址的机器上握手必超时 (TCP 不受影响)。按 sb_quic_listen_plan 展开成
     # "具体 IPv6 inbound" + 同端口 "0.0.0.0 inbound(-v4)" —— 线上 hysteria2-01.json

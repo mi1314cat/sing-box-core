@@ -45,7 +45,9 @@ TEST_DOMAIN = "check.example.com"
 # 由协议模块自己读的字段(其余字段属于 lib.sh 的公共问答)
 PROTO_LOCAL_FIELDS = {
     "cert", "domain", "cert_file", "key_file",
-    "method", "key", "congestion", "obfs", "up_mbps", "down_mbps",
+    "method", "key", "congestion", "obfs", "obfs_password", "hop",
+    "up_mbps", "down_mbps", "masquerade_type", "masquerade_url",
+    "masquerade_dir", "masquerade_content", "masquerade_status",
     "padding", "idle_check", "idle_timeout", "min_idle",
 }
 # flow 的守卫在 lib.sh 的 sb_ask_flow 里(不在协议模块), 所以不列进上面这张表。

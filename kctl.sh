@@ -2294,6 +2294,15 @@ def const(name, src):
     return m.group(1)
 
 
+def env_number(name, src):
+    """读 lib.sh 里形如 NAME="${NAME:-60}" 的数值默认（标量默认值的真源）。"""
+    m = re.search(r'^%s="\$\{%s:-([0-9]+)\}"' % (re.escape(name), re.escape(name)),
+                  src, re.M)
+    if not m:
+        die("内核真源里找不到 %s 的数值默认（形如 NAME=\"${NAME:-N}\"）" % name)
+    return int(m.group(1))
+
+
 def case_tokens(body, head):
     """case <head> in 的各分支取值（跳过 * / ? 兜底支）。"""
     m = re.search(r'case %s in\s*\n(.*?)\n\s*esac' % re.escape(head), body, re.S)
@@ -2361,7 +2370,9 @@ SPECS = {
     "hysteria2": dict(label="Hysteria2", cert=True, cert_default="self", access=False,
                       transport=False, flow=False, mux=False, fragment=False,
                       ech=True, utls=False, generated=["password"],
-                      extra=["up_mbps", "down_mbps", "obfs"]),
+                      extra=["up_mbps", "down_mbps", "obfs", "obfs_password", "hop",
+                             "masquerade_type", "masquerade_url", "masquerade_dir",
+                             "masquerade_content", "masquerade_status"]),
     "tuic": dict(label="TUIC v5", cert=True, cert_default="self", access=False,
                  transport=False, flow=False, mux=False, fragment=False, ech=True,
                  utls=False, generated=["uuid", "password"], extra=["congestion"]),
@@ -2385,6 +2396,8 @@ UTLS_DEFAULT = const("SB_DEFAULT_UTLS_FP", LIB)
 if UTLS_DEFAULT not in UTLS_VALUES:
     die("SB_DEFAULT_UTLS_FP=%s 不在 SB_UTLS_FINGERPRINTS 里" % UTLS_DEFAULT)
 LISTEN_DEFAULT = const("SB_LISTEN_DEFAULT", LIB)
+HY2_UP_DEFAULT = env_number("SB_HY2_UP_MBPS", LIB)
+HY2_DOWN_DEFAULT = env_number("SB_HY2_DOWN_MBPS", LIB)
 FLOW_APPLIED = const("SB_FLOW_DEFAULT", LIB)
 ACCESS_VALUES = case_tokens(func_body("ask_access_mode", LIB), '"$_am"')
 FLOW_VALUES = flow_values(func_body("sb_ask_flow", LIB))
@@ -2450,16 +2463,27 @@ def set_proto(p):
 
 
 def prepare(p):
-    """按最终协议准备字段表: create/schema/plan 都必须先过它。"""
-    global FIELDS, NAMES
+    """按最终协议准备字段表: create/schema/plan/parse 都必须先过它。
+
+    preset 的 values 也在这里从 presets 现生成 —— 不另写一份 id 列表。
+    `none` 放在第一项且 default=none，Web 端做下拉时默认落在"不用预置"，
+    不会把 presets[0]（可能要求真证书）误当默认档。
+    """
+    global FIELDS, NAMES, PRESETS
     set_proto(p)
     FIELDS = build_fields()
     NAMES = [f["name"] for f in FIELDS]
+    PRESETS = build_presets(set(NAMES))
+    preset_values = ["none"] + [it["id"] for it in PRESETS]
+    for _f in FIELDS:
+        if _f["name"] == "preset":
+            _f["values"] = preset_values
     return FIELDS
 
 
 FIELDS = []
 NAMES = []
+PRESETS = []
 
 
 def preset_rows():
@@ -2529,6 +2553,10 @@ def build_presets(names):
                 params["ech"] = True
             if "pad" in extra and "padding" in names:
                 params["padding"] = "explicit"
+            # hy2 的 h2-default/h2-ech 标签写着 Salamander，实际有没有开必须
+            # 由同一个 extra 列决定（schema.presets 与内核解析器共用这一列）。
+            if "obfs" in extra and "obfs" in names:
+                params["obfs"] = True
         # CDN 预置 = 监听 0.0.0.0 供 Cloudflare 回源（内核的 access_mode=cdn）。
         # 必须放进 params: 前端预填、create 判断"预置覆盖了哪些字段"、回执校验
         # 都读这一份, 否则 create 会把基线的 access_mode=direct 一起发下去,
@@ -2552,8 +2580,6 @@ EXCLUDED = [
      "reason": "只在 mux=1 之后被读的档位子参数, 无独立守卫/校验"},
     {"name": "mux_maxstr",
      "reason": "只在 mux=1 之后被读的档位子参数, 无独立守卫/校验"},
-    {"name": "hop",
-     "reason": "hysteria2 的 UDP 端口跳跃要改 iptables DNAT, 非交互 create 不做(交互菜单仍可用)"},
 ]
 
 
@@ -2646,16 +2672,47 @@ def build_fields():
             "否则长度无法校验（错长度会建出连不上的节点）。**密钥不回显**：回执里只报字段名。",
             secret=True)
     if proto == "hysteria2":
-        fld("up_mbps", "上行速率提示 (Mbps)", "int", None, "advanced",
-            "给内核的链路速率提示（不是限速）。留空=内核默认 60。整数 1-100000。",
+        fld("up_mbps", "上行速率提示 (Mbps)", "int", HY2_UP_DEFAULT, "advanced",
+            "按**客户端视角**：客户端上传/服务端接收。hysteria2.sh 写服务端 down_mbps 时"
+            "会自动对调（内核入站 up_mbps=服务端发送=客户端下载），客户端产物写回本值。"
+            "这是链路速率提示不是限速，默认 %d，正整数 1-100000。" % HY2_UP_DEFAULT,
             min=1, max=100000, advanced=True)
-        fld("down_mbps", "下行速率提示 (Mbps)", "int", None, "advanced",
-            "给内核的链路速率提示（不是限速）。留空=内核默认 200。整数 1-100000。",
+        fld("down_mbps", "下行速率提示 (Mbps)", "int", HY2_DOWN_DEFAULT, "advanced",
+            "按**客户端视角**：客户端下载/服务端发送。服务端 inbound 的 up_mbps 会写这个值"
+            "（方向对调见 hysteria2.sh 注释），客户端产物写回本值。默认 %d，正整数 1-100000。"
+            % HY2_DOWN_DEFAULT,
             min=1, max=100000, advanced=True)
         fld("obfs", "obfs 混淆 (salamander)", "bool", False, "advanced",
-            "true=开启 salamander 混淆（密码由内核随机生成并写进两端产物）。"
-            "false=不写 obfs 字段（不写 obfs 才是无混淆的安全写法：旧版无条件吐空 obfs 参数会把 mihomo 整个订阅打成 0 节点）。",
-            advanced=True)
+            "true=开启 salamander 混淆并写进服务端/客户端/分享链接。密码默认由内核随机生成；"
+            "要固定密码给 obfs_password。false=不写 obfs 字段（旧版无条件吐空 obfs 参数会把"
+            "mihomo 整个订阅打成 0 节点）。", advanced=True)
+        fld("obfs_password", "obfs 密码", "text", None, "advanced",
+            "obfs=salamander 的固定密码。留空=开启混淆时内核生成 24 位 hex。"
+            "只允许 URL 安全字符 A-Za-z0-9._~-（1-128 字符）；给了密码即表示要开混淆，"
+            "与 obfs=false 同时给会被拒绝。密码不回显（secret）。",
+            secret=True, show_if={"obfs": [True]}, advanced=True)
+        fld("hop", "端口跳跃范围", "text", None, "advanced",
+            "服务端 iptables DNAT 把 UDP 起-止 重定向到真实监听端口，客户端写 server_ports。"
+            "格式 起-止（如 30000-31000），端口 1-65535 且 起<=止。需要 root + iptables，"
+            "装不上会拒绝创建（不会假成功）；留空=不开启。跳跃间隔固定 30s/最大 60s。"
+            "删除节点时按 out/sb_meta-<tag>.json 记录的范围撤销 DNAT。")
+        fld("masquerade_type", "伪装站类型 (masquerade)", "enum", "off", "advanced",
+            "off=不写 masquerade（HTTP/3 探测得到 404，仍可用但更像代理）；"
+            "proxy=反代一个真实站点（如 https://www.bing.com，注意第三方反代/带宽风险）；"
+            "file=本地静态目录假站；string=返回固定文本。",
+            values=["off", "proxy", "file", "string"], advanced=True)
+        fld("masquerade_url", "伪装站 URL", "text", None, "advanced",
+            "masquerade_type=proxy 时必填，http(s) URL；rewrite_host 固定写 true。",
+            show_if={"masquerade_type": ["proxy"]}, advanced=True)
+        fld("masquerade_dir", "伪装站静态目录", "path", None, "advanced",
+            "masquerade_type=file 时必填，必须是已存在的目录。",
+            show_if={"masquerade_type": ["file"]}, advanced=True)
+        fld("masquerade_content", "伪装站文本", "text", None, "advanced",
+            "masquerade_type=string 时必填，单行文本（由 jq 转义写入）。",
+            show_if={"masquerade_type": ["string"]}, advanced=True)
+        fld("masquerade_status", "伪装站状态码", "int", 200, "advanced",
+            "masquerade_type=string 时的 HTTP 状态码（100-599），默认 200。",
+            min=100, max=599, show_if={"masquerade_type": ["string"]}, advanced=True)
     if proto == "tuic":
         fld("congestion", "拥塞控制", "enum", "bbr", "advanced",
             "内核只认 bbr/cubic/new_reno 三个值（学术写法 new-reno 会在 initialize 阶段直接失败）。"
@@ -2675,9 +2732,14 @@ def build_fields():
         fld("min_idle", "最少保留空闲会话数", "int", None, "advanced",
             "客户端产物字段 min_idle_session。留空/0 = 不写, 用 sing-box 默认 0。",
             min=0, max=86400, advanced=True)
-    fld("listen_addr", "监听地址", "text", None, "advanced",
-        "服务端 bind 地址。留空=内核默认 \"%s\"（IPv4+IPv6 双栈）。"
-        "CDN 模式下实际值由 access_mode 决定，这里给了也会被覆盖。" % LISTEN_DEFAULT,
+    _listen_extra = ""
+    if proto in ("hysteria2", "tuic"):
+        _listen_extra = (" 该协议是 QUIC/UDP：落盘时会把 :: 展开成具体 IPv6 + 0.0.0.0"
+                         "（避免回包源地址被路由表改写）；显式写 0.0.0.0 则只收 IPv4。")
+    fld("listen_addr", "监听地址", "text", LISTEN_DEFAULT, "advanced",
+        "服务端 bind 地址。默认 \"%s\"（IPv4+IPv6 双栈）；可以写 0.0.0.0（只收 IPv4）"
+        "或 127.0.0.1（只听本机）。CDN 模式下实际值由 access_mode 决定，这里给了也会被覆盖。%s"
+        % (LISTEN_DEFAULT, _listen_extra),
         advanced=True)
     if SP["flow"]:
         fld("flow", "流控 (XTLS Vision)", "enum", "vision", "advanced",
@@ -2704,11 +2766,13 @@ def build_fields():
             "不在表里的值适配层直接拒 —— 内核自己会静默回落 %s，机器调用方拿不到错就发现不了。"
             % (len(UTLS_VALUES), UTLS_DEFAULT),
             values=UTLS_VALUES, advanced=True)
-    fld("preset", "预置方案", "text", "none", "preset",
+    fld("preset", "预置方案", "enum", "none", "preset",
         "取 presets[].id（如 tcp-vision / grpc-video / ws-cdn / tuic-ech）。内核按"
         "「显式字段 > 预置 > 基线默认值」解析：预置只补你没显式给的维度，"
-        "显式字段永远优先。none=不用预置。需要真证书的预置（CDN 档）必须同时给 cert_file/key_file。",
-        advanced=True)
+        "显式字段永远优先。none=不用预置（默认，且 values 里第一个就是 none）。"
+        "可用值由 SB_PRESETS 现生成，与 presets[] 同源；需要真证书的预置（CDN 档）"
+        "必须同时给 cert_file/key_file。",
+        values=["none"], advanced=True)
     return F
 
 
@@ -2718,7 +2782,7 @@ def schema_data():
         "proto": proto,
         "protocol_label": SP["label"],
         "fields": FIELDS,
-        "presets": build_presets(set(NAMES)),
+        "presets": PRESETS,
         "params_only_keys": ["proto"],
         "generated": SP["generated"],
         "excluded_args": EXCLUDED,
@@ -2764,7 +2828,7 @@ if mode == "plan":
         "types": {f["name"]: f["type"] for f in FIELDS},
         # 与 schema.presets 同源（都走 build_presets ← lib.sh 的 SB_PRESETS）:
         # create 用它校验 --preset 的名字、并判断预置覆盖了哪些字段。
-        "presets": build_presets(set(NAMES)),
+        "presets": PRESETS,
     }, ensure_ascii=False))
     raise SystemExit(0)
 
@@ -2874,6 +2938,36 @@ if mode == "parse":
                     errors.append((key, "只接受 IPv4/IPv6 字面量（如 :: / 0.0.0.0 / 127.0.0.1）"))
                 else:
                     out[key] = tok
+            elif key == "obfs_password":
+                if not re.fullmatch(r"[A-Za-z0-9._~-]{1,128}", tok):
+                    errors.append((key, "只允许 URL 安全字符 A-Za-z0-9._~-（1-128 字符）"))
+                else:
+                    out[key] = tok
+            elif key == "hop":
+                m = re.fullmatch(r"([0-9]+)-([0-9]+)", tok)
+                if not m:
+                    errors.append((key, "格式 起-止（如 30000-31000）"))
+                else:
+                    hs, he = int(m.group(1)), int(m.group(2))
+                    if not (1 <= hs <= 65535 and 1 <= he <= 65535 and hs <= he):
+                        errors.append((key, "端口须在 1-65535 且 起<=止"))
+                    else:
+                        out[key] = "%d-%d" % (hs, he)
+            elif key == "masquerade_url":
+                if not re.fullmatch(r"https?://[^\s\"\\]+", tok):
+                    errors.append((key, "只接受 http(s) URL（不能含空白/引号/反斜杠）"))
+                else:
+                    out[key] = tok
+            elif key == "masquerade_dir":
+                if not os.path.isdir(tok):
+                    errors.append((key, "目录不存在: %s" % tok))
+                else:
+                    out[key] = tok
+            elif key == "masquerade_content":
+                if re.search(r"[\r\n]", tok):
+                    errors.append((key, "只接受单行文本（不支持换行）"))
+                else:
+                    out[key] = tok
             elif key == "key":
                 # SS2022 PSK: 必须是合法 base64, 且长度与算法匹配(错长度=建出来也连不上)
                 try:
@@ -2893,6 +2987,47 @@ if mode == "parse":
                             out[key] = tok
             else:
                 out[key] = tok
+    # ---- 协议内的联动/缺省推导（仍在这一层，内核脚本再做一次防御校验）----
+    if proto == "hysteria2":
+        if "obfs_password" in out:
+            if out.get("obfs") == "0":
+                errors.append(("obfs", "给了 obfs_password 时 obfs 不能为 false"))
+            elif "obfs" not in out:
+                out["obfs"] = "1"          # 密码即表示要开混淆
+        _mt = out.get("masquerade_type")
+        _url = out.get("masquerade_url")
+        _dir = out.get("masquerade_dir")
+        _content = out.get("masquerade_content")
+        _status = out.get("masquerade_status")
+        if _mt is None:
+            if _url:
+                _mt = out["masquerade_type"] = "proxy"
+            elif _dir:
+                _mt = out["masquerade_type"] = "file"
+            elif _content or _status not in (None, "200"):
+                _mt = out["masquerade_type"] = "string"
+        if _mt == "off":
+            if _url or _dir or _content or _status not in (None, "200"):
+                errors.append(("masquerade_type", "masquerade_type=off 时不能给 masquerade_url/dir/content/非 200 的 status"))
+        elif _mt == "proxy":
+            if not _url:
+                errors.append(("masquerade_url", "masquerade_type=proxy 需要 masquerade_url"))
+            if _dir or _content:
+                errors.append(("masquerade_type", "masquerade_type=proxy 不能同时给 dir/content"))
+            if _status not in (None, "200"):
+                errors.append(("masquerade_type", "masquerade_type=proxy 不支持 masquerade_status"))
+        elif _mt == "file":
+            if not _dir:
+                errors.append(("masquerade_dir", "masquerade_type=file 需要 masquerade_dir"))
+            if _url or _content:
+                errors.append(("masquerade_type", "masquerade_type=file 不能同时给 url/content"))
+            if _status not in (None, "200"):
+                errors.append(("masquerade_type", "masquerade_type=file 不支持 masquerade_status"))
+        elif _mt == "string":
+            if not _content:
+                errors.append(("masquerade_content", "masquerade_type=string 需要 masquerade_content"))
+            if _url or _dir:
+                errors.append(("masquerade_type", "masquerade_type=string 不能同时给 url/dir"))
     if errors:
         emit_error("INVALID_ARGUMENT",
                    "参数非法: %s（第一个出错字段: %s）" % ("; ".join("%s %s" % (k, m) for k, m in errors),
@@ -3264,6 +3399,11 @@ cmd_server_node_create() {
       tr_host) [[ "${V[transport]}" != tcp ]] && used+=("$_k") ;;
       # flow 只在 Reality + 裸 TCP 时才会落盘, 否则写进 used_defaults 就是谎报
       flow) [[ "${V[cert]}" == reality && "${V[transport]}" == tcp ]] && used+=("$_k") ;;
+      # HY2 条件字段: 没开混淆/没选这个 masquerade 类型时, 不该谎报"用了默认"
+      obfs_password) [[ "${V[obfs]}" == "1" ]] && used+=("$_k") ;;
+      masquerade_url) [[ "${V[masquerade_type]}" == "proxy" ]] && used+=("$_k") ;;
+      masquerade_dir) [[ "${V[masquerade_type]}" == "file" ]] && used+=("$_k") ;;
+      masquerade_content|masquerade_status) [[ "${V[masquerade_type]}" == "string" ]] && used+=("$_k") ;;
       *) used+=("$_k") ;;
     esac
   done
@@ -3359,6 +3499,21 @@ try:
         eff["method"] = ib["method"]
     if proto == "hysteria2":
         eff["obfs"] = bool((ib.get("obfs") or {}).get("type"))
+        mq = ib.get("masquerade") if isinstance(ib.get("masquerade"), dict) else None
+        eff["masquerade_type"] = (mq or {}).get("type") or "off"
+        for _mk in ("masquerade_url", "masquerade_dir", "masquerade_content", "masquerade_status"):
+            eff[_mk] = None
+        if mq:
+            if mq.get("type") == "proxy":
+                eff["masquerade_url"] = mq.get("url")
+            elif mq.get("type") == "file":
+                eff["masquerade_dir"] = mq.get("directory")
+            elif mq.get("type") == "string":
+                eff["masquerade_content"] = mq.get("content")
+                sc = mq.get("status_code")
+                eff["masquerade_status"] = sc if isinstance(sc, int) else (int(sc) if sc else 200)
+        # hop 只存在客户端产物（server 侧是 iptables DNAT，不在配置里）
+        eff["hop"] = None
     if proto == "tuic" and ib.get("congestion_control"):
         eff["congestion"] = ib["congestion_control"]
     if proto == "anytls":
@@ -3397,6 +3552,11 @@ try:
             eff["up_mbps"] = po["up_mbps"]      # 客户端侧值(与服务端对调, 见 hysteria2.sh 注释)
         if po.get("down_mbps") is not None:
             eff["down_mbps"] = po["down_mbps"]
+        sp = po.get("server_ports")
+        if isinstance(sp, list) and sp:
+            eff["hop"] = str(sp[0]).replace(":", "-")
+        elif isinstance(sp, str) and sp:
+            eff["hop"] = sp.replace(":", "-")
         for k, key in (("idle_check", "idle_session_check_interval"),
                        ("idle_timeout", "idle_session_timeout"),
                        ("min_idle", "min_idle_session")):
@@ -3456,7 +3616,8 @@ if "tr_path" in given and req.get("tr_path") and eff.get("transport") == "tcp":
 # ---- 协议专属字段: 请求了却没落盘 → 明说（不许静默降级）----
 for _k, _human in (("method", "加密方法"), ("congestion", "拥塞控制"),
                    ("obfs", "obfs"), ("up_mbps", "上行速率提示"),
-                   ("down_mbps", "下行速率提示"), ("padding", "padding_scheme"),
+                   ("down_mbps", "下行速率提示"), ("hop", "端口跳跃"),
+                   ("masquerade_type", "masquerade 类型"), ("padding", "padding_scheme"),
                    ("idle_check", "空闲会话检查间隔"), ("idle_timeout", "空闲会话超时"),
                    ("min_idle", "最少保留空闲会话数")):
     if _k not in given:
@@ -3469,6 +3630,12 @@ for _k, _human in (("method", "加密方法"), ("congestion", "拥塞控制"),
         # padding 允许内核改写成等价的默认方案, 只要求"落盘且非空"
         if not _ef:
             warn.append("padding_scheme 未落盘: 请求值没有写进配置")
+        continue
+    if _k == "obfs":
+        # 请求值在 eff 里是 "1"/"0" 字符串, 回读后是 bool; 直接 str 比较
+        # 会把正常的 true 报成 "请求 1, 实际 True" 的假告警。
+        if bool(_ef) != (_rq in (True, "1", "true", "on", "yes")):
+            warn.append("%s 未生效: 请求 %s, 实际 %s" % (_human, _rq, _ef))
         continue
     if isinstance(_rq, bool):
         if bool(_ef) != _rq:
