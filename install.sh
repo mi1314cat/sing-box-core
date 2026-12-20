@@ -33,26 +33,102 @@ die(){  err "$*"
     fi
     printf "${RED}请根据上面的原因检查后重试。安装没有完成。${PLAIN}\n" >&2; exit 1; }
 
-# 放行一个端口 (ufw / firewalld / iptables); install.sh 不依赖 lib.sh, 故自带一份
-open_port() {
-    local port="$1"
+# 端口开关: 优先联动 catSafety(owner=sing-box); 无 catSafety 时走原有本地防火墙逻辑。
+# install.sh 不依赖 lib.sh, 故自带一份。
+# 注意：当前调用点仅用于 share-service TCP 端口；proto 默认 tcp，可按需传入 tcp|udp。
+_FW_HINT_SHOWN=0
+_FW_CS_SOURCED=0
+_fw_catsafety_available() {
+    command -v catSafety >/dev/null 2>&1 || [[ -f /opt/catSafety/api.sh ]]
+}
+_fw_catsafety_call() { # <open|close> <port> [proto]
+    local action="$1" port="$2" proto="${3:-tcp}"
+    if command -v catSafety >/dev/null 2>&1; then
+        # v2 CLI：owner 在前
+        catSafety port "$action" sing-box "$port" --proto "$proto"
+        return $?
+    fi
+    if [[ -f /opt/catSafety/api.sh ]]; then
+        if [[ "${_FW_CS_SOURCED:-0}" != "1" ]]; then
+            # api.sh 是 source 型函数库（无 CLI 分发）
+            # shellcheck disable=SC1091
+            . /opt/catSafety/api.sh >/dev/null 2>&1 || return 1
+            _FW_CS_SOURCED=1
+        fi
+        case "$action" in
+            open)  catsafety_open  sing-box "${proto}:${port}" ;;
+            close) catsafety_close sing-box "${proto}:${port}" ;;
+            *) return 1 ;;
+        esac
+        return $?
+    fi
+    return 127
+}
+_fw_no_catsafety_hint() {
+    if [[ "${_FW_HINT_SHOWN:-0}" != "1" ]]; then
+        warn "未检测到 catSafety，已回退到本机防火墙命令（建议安装 catSafety 统一管理端口）"
+        _FW_HINT_SHOWN=1
+    fi
+}
+
+_open_port_local() { # <port> [proto]
+    local port="$1" proto="${2:-tcp}"
+    if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q "Status: active"; then
+        ufw allow "$port/$proto" >/dev/null 2>&1 || return 1
+    elif command -v firewall-cmd >/dev/null && firewall-cmd --state 2>/dev/null | grep -q running; then
+        firewall-cmd --zone=public --add-port="$port/$proto" --permanent >/dev/null 2>&1 || return 1
+        firewall-cmd --reload >/dev/null 2>&1
+    elif command -v iptables >/dev/null; then
+        iptables -C INPUT -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null \
+            || iptables -I INPUT -p "$proto" --dport "$port" -j ACCEPT
+    else
+        return 1   # 没有防火墙工具: 不算失败, 但也无法保证对外
+    fi
+    return 0
+}
+_close_port_local() { # <port> [proto]
+    local port="$1" proto="${2:-tcp}"
+    if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q "Status: active"; then
+        ufw delete allow "$port/$proto" >/dev/null 2>&1 || return 1
+    elif command -v firewall-cmd >/dev/null && firewall-cmd --state 2>/dev/null | grep -q running; then
+        firewall-cmd --zone=public --remove-port="$port/$proto" --permanent >/dev/null 2>&1 || return 1
+        firewall-cmd --reload >/dev/null 2>&1
+    elif command -v iptables >/dev/null; then
+        iptables -D INPUT -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null || return 1
+    else
+        return 1
+    fi
+    return 0
+}
+
+open_port() { # <port> [proto]
+    local port="$1" proto="${2:-tcp}"
     # 登记到 .fw-ports, 供卸载时按清单清理 (不扫全表, 避免误删系统规则)
     if [[ -n "${SRV_ROOT:-}" ]]; then
         mkdir -p "$SRV_ROOT" 2>/dev/null
         grep -qxF "$port" "$SRV_ROOT/.fw-ports" 2>/dev/null || echo "$port" >> "$SRV_ROOT/.fw-ports" 2>/dev/null || true
     fi
-    if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q "Status: active"; then
-        ufw allow "$port/tcp" >/dev/null 2>&1 || return 1
-    elif command -v firewall-cmd >/dev/null && firewall-cmd --state 2>/dev/null | grep -q running; then
-        firewall-cmd --zone=public --add-port="$port/tcp" --permanent >/dev/null 2>&1 || return 1
-        firewall-cmd --reload >/dev/null 2>&1
-    elif command -v iptables >/dev/null; then
-        iptables -C INPUT -p tcp --dport "$port" -j ACCEPT 2>/dev/null \
-            || iptables -I INPUT -p tcp --dport "$port" -j ACCEPT
-    else
-        return 1   # 没有防火墙工具: 不算失败, 但也无法保证对外
+    if _fw_catsafety_available; then
+        if _fw_catsafety_call open "$port" "$proto"; then
+            return 0
+        fi
+        warn "catSafety 放行端口失败: ${port}/${proto} (owner=sing-box)；请检查 catSafety 状态后重试"
+        return 1
     fi
-    return 0
+    _fw_no_catsafety_hint
+    _open_port_local "$port" "$proto"
+}
+close_port() { # <port> [proto]
+    local port="$1" proto="${2:-tcp}"
+    if _fw_catsafety_available; then
+        if _fw_catsafety_call close "$port" "$proto"; then
+            return 0
+        fi
+        warn "catSafety 关闭端口失败: ${port}/${proto} (owner=sing-box)；请检查 catSafety 状态后重试"
+        return 1
+    fi
+    _fw_no_catsafety_hint
+    _close_port_local "$port" "$proto"
 }
 
 
@@ -775,7 +851,7 @@ EOF
                 ok "公共分享服务 (端口 $_pss_port, 防火墙已放行)"
             else
                 warn "公共分享服务在 $_pss_port, 但防火墙放行失败"
-                warn "  分享链接仅本机可用; 请手动放行: ufw allow $_pss_port/tcp"
+                warn "  分享链接仅本机可用；请手动放行端口 ${_pss_port}/tcp 后重试"
             fi
         else
             warn "公共分享服务未就绪, 分享链接暂不可用 (不影响主面板)"

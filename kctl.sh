@@ -442,6 +442,22 @@ print(json.dumps({
                      {"supported": False,
                       "granularity": "aggregate", "format": "clash-api",
                       "reason": strr}),
+    # 防火墙状态探测/计划（Phase 1 只读）：只探测/计算，不改规则、不重启服务。
+    # plan 只输出将执行动作与风险；apply 仍 UNSUPPORTED（由 dispatch 返回）。
+    "server.firewall.status": {"supported": True, "since": 1,
+                           "readonly": True, "side_effects": False,
+                           "root_required": False,
+                           "argv": ["--name", "--json"],
+                           "probes": ["catSafety", "ufw", "nft", "iptables", "firewalld"],
+                           "fields": ["backend", "writable", "reason", "notes"],
+                           "reason": None},
+    "server.firewall.plan": {"supported": True, "since": 1,
+                           "readonly": True, "side_effects": False,
+                           "root_required": False,
+                           "argv": ["--op", "--port", "--proto", "--name", "--json"],
+                           "probes": ["catSafety", "ufw", "nft", "iptables", "firewalld"],
+                           "fields": ["op", "port", "proto", "backend", "would_execute", "risks", "blocked", "notes"],
+                           "reason": None},
     "service.control":    {"supported": True, "since": 1},
   },
   "prefix": {"client": "SB_SUBS_PREFIX", "server": "SB_SERVER_NAME"},
@@ -1205,6 +1221,354 @@ PY
   [[ "$same" == "true" ]] || msg="$msg、⚠ 节点片段发生了变化"
   emit "$data" "$msg；$_AGG_NOTE"
   return 0
+}
+
+# ------------------------------------------------------------------ server firewall
+# 只读探测：不改规则、不重启服务、不写文件。
+_firewall_probe() {  # $1=name(可选) -> stdout: JSON data
+  python3 - "$1" "$(id -u 2>/dev/null || echo -1)" <<'PY'
+import json, os, shutil, subprocess, sys
+
+name = (sys.argv[1] if len(sys.argv) > 1 else "") or ""
+try:
+    uid = int(sys.argv[2])
+except Exception:
+    uid = -1
+
+def has(cmd):
+    return shutil.which(cmd) is not None
+
+def run(cmd, timeout=3):
+    try:
+        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           text=True, timeout=timeout)
+        return r.returncode, (r.stdout or "").strip(), (r.stderr or "").strip()
+    except Exception as e:
+        return 127, "", str(e)
+
+notes = []
+backends = {}
+
+# catSafety（按常见命令名探测；只读不执行）
+catsafety_cmd = None
+for c in ("catsafety", "cat-safety", "cat_safety", "catsafe"):
+    if has(c):
+        catsafety_cmd = c
+        break
+catsafety_present = catsafety_cmd is not None
+backends["catSafety"] = {"present": catsafety_present, "command": catsafety_cmd}
+if not catsafety_present:
+    notes.append("catSafety: 未检测到命令（catsafety/cat-safety/cat_safety/catsafe）")
+
+# ufw
+ufw_present = has("ufw")
+ufw_active = None
+ufw_detail = None
+if ufw_present:
+    conf = "/etc/ufw/ufw.conf"
+    if os.path.isfile(conf):
+        try:
+            txt = open(conf, "r", encoding="utf-8", errors="ignore").read()
+            for line in txt.splitlines():
+                line = line.strip()
+                if line.upper().startswith("ENABLED="):
+                    ufw_active = line.split("=", 1)[1].strip().lower() in ("yes", "true", "1")
+                    ufw_detail = line
+                    break
+        except Exception as e:
+            notes.append(f"ufw: 读取 {conf} 失败: {e}")
+    if ufw_active is None:
+        notes.append("ufw: 已安装，但无法仅凭文件确认是否启用（未读到 ENABLED=）")
+else:
+    notes.append("ufw: 未安装")
+backends["ufw"] = {"present": ufw_present, "active": ufw_active, "detail": ufw_detail}
+
+# firewalld
+firewalld_present = has("firewall-cmd")
+if firewalld_present:
+    if has("systemctl"):
+        rc, out, _ = run(["systemctl", "is-active", "firewalld"])
+        firewalld_active = (out == "active")
+        backends["firewalld"] = {"present": True, "active": firewalld_active, "service_state": out or "unknown"}
+    else:
+        backends["firewalld"] = {"present": True, "active": None, "service_state": "unknown(no-systemctl)"}
+        notes.append("firewalld: firewall-cmd 存在但无 systemctl，无法确认 active 状态")
+else:
+    backends["firewalld"] = {"present": False, "active": False}
+
+# nft
+nft_present = has("nft")
+if nft_present:
+    rc, out, err = run(["nft", "list", "tables"])
+    if rc == 0:
+        tables = [l.strip() for l in out.splitlines() if l.strip().startswith("table ")]
+        backends["nft"] = {"present": True, "ruleset_readable": True, "tables_count": len(tables)}
+    else:
+        backends["nft"] = {"present": True, "ruleset_readable": False}
+        notes.append("nft: 已安装但无法读取规则集（可能需要 root 或 nftables 未启用）")
+else:
+    backends["nft"] = {"present": False, "ruleset_readable": False}
+
+# iptables
+iptables_present = has("iptables")
+if iptables_present:
+    rc, out, err = run(["iptables", "--version"])
+    iptables_detail = out.splitlines()[0] if out else None
+    backends["iptables"] = {"present": True, "version": iptables_detail}
+else:
+    backends["iptables"] = {"present": False}
+
+# 选择主 backend（只读推断）
+backend = "none"
+reason = None
+if catsafety_present:
+    backend = "catSafety"
+    reason = f"检测到 catSafety 命令: {catsafety_cmd}"
+elif backends["firewalld"].get("active") is True:
+    backend = "firewalld"
+    reason = "firewalld service active"
+elif ufw_active is True:
+    backend = "ufw"
+    reason = "ufw 已启用（/etc/ufw/ufw.conf ENABLED=yes）"
+elif nft_present and backends["nft"].get("ruleset_readable") is True:
+    backend = "nft"
+    reason = "nft 已安装且可读取规则集"
+elif iptables_present:
+    backend = "iptables"
+    reason = "检测到 iptables（未检测到更高优先级的活动后端）"
+elif ufw_present:
+    backend = "ufw"
+    reason = "检测到 ufw（未确认启用）"
+elif nft_present:
+    backend = "nft"
+    reason = "检测到 nft（未确认规则集可读）"
+elif firewalld_present:
+    backend = "firewalld"
+    reason = "检测到 firewalld（未确认 active）"
+else:
+    backend = "none"
+    reason = "未检测到受支持的防火墙后端"
+
+if backend == "none":
+    writable = False
+    writable_reason = "无可用后端"
+elif uid == 0:
+    writable = True
+    writable_reason = "当前为 root（具备修改权限）；本命令仅读取不修改"
+else:
+    writable = False
+    writable_reason = f"当前 uid={uid} 非 root；本命令仅读取不修改"
+
+data = {
+    "name": name or None,
+    "backend": backend,
+    "writable": writable,
+    "reason": reason,
+    "notes": notes,
+    "probe": {"uid": uid, "writable_reason": writable_reason, "readonly": True},
+    "backends": backends,
+}
+print(json.dumps(data, ensure_ascii=False))
+PY
+}
+
+cmd_server_firewall_status() {
+  local name=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --name) _need_value --name "$#" "${2:-}"; name="$2"; shift 2 ;;
+      --json) shift ;;
+      *) _json_fail INVALID_ARGUMENT "未知参数: $1（用法: server firewall status [--name N] [--json]）" "null" 2 ;;
+    esac
+  done
+  local data
+  data="$(_firewall_probe "$name")" || _json_fail INTERNAL "防火墙状态探测失败" "null" 1
+  local msg
+  msg="$(python3 - "$data" "$name" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1]); name = sys.argv[2] or "all"
+print(f"防火墙状态（只读探测）: backend={d.get('backend','unknown')} writable={str(bool(d.get('writable'))).lower()} name={name}")
+PY
+)" || msg="防火墙状态（只读探测）"
+  emit "$data" "$msg"
+}
+
+cmd_server_firewall_plan() {
+  local op="" port="" proto="tcp" name=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --op)    _need_value --op "$#" "${2:-}"; op="$2"; shift 2 ;;
+      --port)  _need_value --port "$#" "${2:-}"; port="$2"; shift 2 ;;
+      --proto) _need_value --proto "$#" "${2:-}"; proto="$2"; shift 2 ;;
+      --name)  _need_value --name "$#" "${2:-}"; name="$2"; shift 2 ;;
+      --json)  shift ;;
+      *) _json_fail INVALID_ARGUMENT "未知参数: $1（用法: server firewall plan --op allow|deny --port P [--proto tcp|udp|both] [--name N] [--json]）" "null" 2 ;;
+    esac
+  done
+  [[ -n "$op" ]] || _json_fail INVALID_ARGUMENT "缺少 --op（allow|deny）" "null" 2
+  [[ "$op" == "allow" || "$op" == "deny" ]] || _json_fail INVALID_ARGUMENT "非法 --op: $op（仅支持 allow|deny）" "null" 2
+  [[ -n "$port" ]] || _json_fail INVALID_ARGUMENT "缺少 --port（1-65535）" "null" 2
+  [[ "$port" =~ ^[0-9]+$ ]] || _json_fail INVALID_ARGUMENT "非法 --port: $port（必须是 1-65535 的整数）" "null" 2
+  if (( port < 1 || port > 65535 )); then
+    _json_fail INVALID_ARGUMENT "非法 --port: $port（必须是 1-65535 的整数）" "null" 2
+  fi
+  [[ "$proto" == "tcp" || "$proto" == "udp" || "$proto" == "both" ]] || _json_fail INVALID_ARGUMENT "非法 --proto: $proto（仅支持 tcp|udp|both）" "null" 2
+
+  local probe
+  probe="$(_firewall_probe "$name")" || _json_fail INTERNAL "防火墙状态探测失败" "null" 1
+
+  local data
+  data="$(python3 - "$probe" "$op" "$port" "$proto" "$name" <<'PY'
+import json, sys
+
+probe = json.loads(sys.argv[1])
+op, port, proto, name = sys.argv[2], int(sys.argv[3]), sys.argv[4], (sys.argv[5] or "")
+backend = probe.get("backend") or "none"
+writable = bool(probe.get("writable"))
+protos = ["tcp", "udp"] if proto == "both" else [proto]
+
+risks = []
+notes = []
+would_execute = []
+blocked = False
+
+# 复用探测结果，不写规则、不重启服务。
+if backend == "none":
+    blocked = True
+    risks.append("未检测到受支持的防火墙后端；plan 仅为诊断结果，不会也不能执行任何规则变更")
+elif not writable:
+    blocked = True
+    risks.append(f"后端 {backend} 当前不可写（{(probe.get('probe') or {}).get('writable_reason','non-root 或不可用')}）；需要 root/对应权限才能真正 apply")
+
+# 计算“将执行”的动作（仅计划，不执行）。命令是代表性动作，实际 apply 需再做幂等检查。
+if backend == "ufw":
+    for pr in protos:
+        would_execute.append({
+            "backend": "ufw",
+            "cmd": ["ufw", op, f"{port}/{pr}"],
+            "note": f"ufw {op} {port}/{pr}（代表性动作；未检查现有规则是否已存在）",
+        })
+    risks.append("ufw 规则作用域默认按入站常见场景；未指定来源地址/网卡，apply 前需确认作用域")
+    if op == "deny":
+        risks.append("deny 可能阻断已有业务连接；请确认端口/协议与业务匹配")
+elif backend == "firewalld":
+    for pr in protos:
+        if op == "allow":
+            would_execute.append({
+                "backend": "firewalld",
+                "cmd": ["firewall-cmd", "--permanent", f"--add-port={port}/{pr}"],
+                "note": "添加永久放行端口后通常还需 reload 才生效",
+            })
+            would_execute.append({
+                "backend": "firewalld",
+                "cmd": ["firewall-cmd", "--reload"],
+                "note": "使永久规则生效（reload 有短暂影响风险）",
+            })
+        else:
+            would_execute.append({
+                "backend": "firewalld",
+                "cmd": ["firewall-cmd", "--permanent", f"--remove-port={port}/{pr}"],
+                "note": "deny 计划按“移除该端口放行规则”计算；若规则原本不存在则无实际效果",
+            })
+            would_execute.append({
+                "backend": "firewalld",
+                "cmd": ["firewall-cmd", "--reload"],
+                "note": "使永久规则生效（reload 有短暂影响风险）",
+            })
+    risks.append("firewalld zone/target/富规则可能影响最终行为；plan 未展开 zone 级细节")
+    if op == "deny":
+        risks.append("deny 采用 remove-port 语义（移除放行），不等同于显式 DROP 富规则；若存在其他放行规则仍可能通行")
+elif backend == "iptables":
+    for pr in protos:
+        action = "ACCEPT" if op == "allow" else "DROP"
+        would_execute.append({
+            "backend": "iptables",
+            "cmd": ["iptables", "-I", "INPUT", "-p", pr, "--dport", str(port), "-j", action],
+            "note": "代表性 INPUT 规则；未处理 IPv6/ip6tables、重复规则、规则顺序与持久化",
+        })
+    risks.append("iptables 规则未做幂等检查，重复 apply 可能产生重复规则")
+    risks.append("未覆盖 ip6tables/IPv6；未处理持久化（重启后可能丢失，依系统而异）")
+    risks.append("直接操作 INPUT 链有锁机/误拦截风险；apply 前必须人工确认")
+    if op == "deny":
+        risks.append("DROP 会静默丢包；请确认不会影响管理端口或关键业务")
+elif backend == "nft":
+    for pr in protos:
+        action = "accept" if op == "allow" else "drop"
+        would_execute.append({
+            "backend": "nft",
+            "cmd": ["nft", "add", "rule", "inet", "<table>", "<chain>", pr, "dport", str(port), action],
+            "note": "占位模板：nft 实际 table/chain 因系统而异，plan 无法安全猜测真实名称",
+        })
+    blocked = True
+    risks.append("nft 规则集结构（table/chain/hook/policy）因系统而异；plan 不生成可直接执行的真实命令")
+    risks.append("需要人工确认目标 table/chain 与优先级后才能 apply")
+elif backend == "catSafety":
+    for pr in protos:
+        would_execute.append({
+            "backend": "catSafety",
+            "cmd": None,
+            "note": f"检测到 catSafety，但未探测到稳定的非交互 CLI 契约；无法计算 {op} {port}/{pr} 的具体命令",
+        })
+    blocked = True
+    risks.append("catSafety 命令契约未知；apply 前必须先确认其支持的参数/非交互方式")
+else:
+    # 未知后端：保持只读诊断
+    for pr in protos:
+        would_execute.append({
+            "backend": backend,
+            "cmd": None,
+            "note": f"后端 {backend} 无内置 plan 模板；不生成命令",
+        })
+    blocked = True
+    risks.append(f"后端 {backend} 无内置 plan 模板；请先人工确认")
+
+notes.append("本命令为只读 plan：未执行任何防火墙命令、未修改规则、未重启服务")
+notes.extend(probe.get("notes") or [])
+
+data = {
+    "name": name or None,
+    "op": op,
+    "port": port,
+    "proto": proto,
+    "protos": protos,
+    "backend": backend,
+    "writable": writable,
+    "readonly": True,
+    "side_effects": False,
+    "blocked": blocked,
+    "would_execute": would_execute,
+    "risks": risks,
+    "notes": notes,
+    "probe": {
+        "uid": (probe.get("probe") or {}).get("uid"),
+        "writable_reason": (probe.get("probe") or {}).get("writable_reason"),
+        "backend_reason": probe.get("reason"),
+        "backends": probe.get("backends") or {},
+        "readonly": True,
+    },
+}
+print(json.dumps(data, ensure_ascii=False))
+PY
+)" || _json_fail INTERNAL "防火墙 plan 计算失败" "null" 1
+
+  local msg
+  msg="$(python3 - "$data" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+print(f"防火墙计划（只读）: op={d.get('op')} port={d.get('port')} proto={d.get('proto')} backend={d.get('backend')} blocked={str(bool(d.get('blocked'))).lower()} actions={len(d.get('would_execute') or [])}")
+PY
+)" || msg="防火墙计划（只读）"
+  emit "$data" "$msg"
+}
+
+cmd_server_firewall() {
+  local sub="${1:-}"; shift || true
+  case "$sub" in
+    status) cmd_server_firewall_status "$@" ;;
+    plan)   cmd_server_firewall_plan "$@" ;;
+    "") _json_fail INVALID_ARGUMENT "缺少 server firewall 子命令 (status|plan)" "null" 2 ;;
+    *)  _json_fail UNSUPPORTED "server firewall $sub 未实现" "null" 3 ;;
+  esac
 }
 
 # ------------------------------------------------------------------ server node export
@@ -4702,6 +5066,7 @@ case "$CMD" in
       node)   cmd_server_node "$@" ;;
       stats)  cmd_server_stats "$@" ;;
       upgrade) cmd_server_upgrade "$@" ;;
+      firewall) cmd_server_firewall "$@" ;;
       "")     _json_fail INVALID_ARGUMENT "缺少 server 子命令" "null" 2 ;;
       *)      _json_fail UNSUPPORTED "server $sub 未实现" "null" 3 ;;
     esac ;;
