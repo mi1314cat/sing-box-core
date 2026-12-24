@@ -830,6 +830,17 @@ apply_change() { # $1=说明 ; 0=成功
     if ! cfg_check >/tmp/.sbapply.$$ 2>&1; then
         print_err "$what 之后配置检查未通过, 未应用到运行中的服务:"
         tail -2 /tmp/.sbapply.$$ >&2; rm -f /tmp/.sbapply.$$
+        # 自动恢复最后一次可正常运行的配置和服务
+        if restore_last_good >/dev/null 2>&1; then
+            regen_selector >/dev/null 2>&1 || true
+            gen_sub_config >/dev/null 2>&1 || true
+            if cfg_check >/dev/null 2>&1; then
+                if [[ -n "$(find_sb_pid || true)" ]]; then do_reload >/dev/null 2>&1 || do_restart >/dev/null 2>&1 || true; else do_start >/dev/null 2>&1 || true; fi
+                print_warn "已恢复上一次可正常运行的配置和服务"
+            else
+                print_err "恢复后配置仍异常, 请手动检查"
+            fi
+        fi
         return 1
     fi
     rm -f /tmp/.sbapply.$$
@@ -840,10 +851,29 @@ apply_change() { # $1=说明 ; 0=成功
             print_warn "配置分发订阅文件刷新失败 (不影响本机服务)"
     fi
     if [[ -n "$(find_sb_pid || true)" ]]; then
-        do_reload && { print_ok "$what 已生效 (已重启)"; return 0; }
+        if do_reload; then
+            save_last_good >/dev/null 2>&1 || true
+            print_ok "$what 已生效 (已重启)"; return 0
+        fi
         print_warn "软重载未成功, 改为重启"
     fi
-    do_start && print_ok "$what 已生效 (已启动服务)" || { print_err "启动失败"; return 1; }
+    if do_start; then
+        save_last_good >/dev/null 2>&1 || true
+        print_ok "$what 已生效 (已启动服务)"; return 0
+    else
+        print_err "启动失败"
+        if restore_last_good >/dev/null 2>&1; then
+            regen_selector >/dev/null 2>&1 || true
+            gen_sub_config >/dev/null 2>&1 || true
+            if cfg_check >/dev/null 2>&1; then
+                if [[ -n "$(find_sb_pid || true)" ]]; then do_reload >/dev/null 2>&1 || do_restart >/dev/null 2>&1 || true; else do_start >/dev/null 2>&1 || true; fi
+                print_warn "已恢复上一次可正常运行的配置和服务"
+            else
+                print_err "恢复后配置仍异常, 请手动检查"
+            fi
+        fi
+        return 1
+    fi
 }
 
 #!/bin/bash
@@ -1120,10 +1150,58 @@ _sb_fetch_err() { # <状态码>
     return 0
 }
 
+# ---------- 配置保护: 最后一次可正常运行的配置 ----------
+# 用途: 导入/更新/应用失败时, 自动恢复到上一次通过校验并成功启动的配置,
+#       避免新订阅异常把原有正常服务搞坏。
+LAST_GOOD_DIR="${CLIENT_ROOT:-/opt/sb-client}/share-state/last-good"
+
+save_last_good() { # 仅在当前配置通过校验时保存
+    [[ -d "$CLIENT_NODE_DIR" ]] || return 0
+    if ! cfg_check >/dev/null 2>&1; then return 1; fi
+    local tmp; tmp=$(mktemp -d "$CLIENT_ROOT/share-state/.lastgood.XXXXXX") || return 1
+    mkdir -p "$tmp/nodes" || { rm -rf "$tmp"; return 1; }
+    cp -a "$CLIENT_NODE_DIR"/. "$tmp/nodes/" || { rm -rf "$tmp"; return 1; }
+    cp -f "$CLIENT_CONF/90-outbounds.json" "$tmp/" || { rm -rf "$tmp"; return 1; }
+    [[ -f "$SUBS_FILE" ]] && { cp -f "$SUBS_FILE" "$tmp/" || { rm -rf "$tmp"; return 1; }; }
+    # 原子替换: 先构建完成, 再替换旧备份
+    rm -rf "$LAST_GOOD_DIR" || { rm -rf "$tmp"; return 1; }
+    mv "$tmp" "$LAST_GOOD_DIR" || { rm -rf "$tmp"; return 1; }
+    return 0
+}
+
+restore_last_good() { # 恢复上一次可正常运行的配置; 返回 0=成功
+    [[ -d "$LAST_GOOD_DIR/nodes" ]] || return 1
+    local tmpcur; tmpcur=$(mktemp -d "$CLIENT_ROOT/share-state/.restore.XXXXXX") || return 1
+    # 先移走当前节点目录, 失败可回滚
+    if [[ -d "$CLIENT_NODE_DIR" ]]; then
+        mv "$CLIENT_NODE_DIR" "$tmpcur/oldnodes" || { rm -rf "$tmpcur"; return 1; }
+    fi
+    mkdir -p "$CLIENT_NODE_DIR" || { mv "$tmpcur/oldnodes" "$CLIENT_NODE_DIR" 2>/dev/null; rm -rf "$tmpcur"; return 1; }
+    if ! cp -a "$LAST_GOOD_DIR/nodes"/. "$CLIENT_NODE_DIR/"; then
+        rm -rf "$CLIENT_NODE_DIR"
+        mv "$tmpcur/oldnodes" "$CLIENT_NODE_DIR" 2>/dev/null || true
+        rm -rf "$tmpcur"
+        return 1
+    fi
+    if [[ -f "$LAST_GOOD_DIR/subscriptions.json" ]]; then
+        if ! cp -f "$LAST_GOOD_DIR/subscriptions.json" "$SUBS_FILE"; then
+            rm -rf "$CLIENT_NODE_DIR"
+            mv "$tmpcur/oldnodes" "$CLIENT_NODE_DIR" 2>/dev/null || true
+            rm -rf "$tmpcur"
+            return 1
+        fi
+    fi
+    rm -rf "$tmpcur"
+    regen_selector >/dev/null 2>&1 || true
+    return 0
+}
+
 # ---------- add: share URL / 本地文件导入 ----------
-add_node() {
+_add_node_impl() {
     local src="$1"
     [[ -n "$src" ]] || { print_err "用法: client.sh add <share-url|节点 URI|本地配置文件>"; return 1; }
+    # 导入前保存最后一次可正常运行的配置, 失败时由包装器恢复。
+    save_last_good >/dev/null 2>&1 || true
     # 本次导入的节点 tag, 供后面反推订阅前缀。必须在每次 add_node 开头清空 ——
     # 否则上一批的 tag 会混进来, 前缀取错。
     IMPORTED_TAGS=""
@@ -1267,8 +1345,20 @@ add_node() {
         # 从此再也生成不出来（CC 实测: 13 条真实链接 → 24 个假节点 + 90-outbounds.json
         # 直接卡在旧内容上）。while read 用 <<< 喂进来, 不会开子 shell, n 和
         # IMPORTED_TAGS 照常累加。
+        declare -A _seen_import=() 2>/dev/null || true
         while IFS= read -r t; do
             [[ -n "$t" ]] || continue
+            # 重复节点名称检测: 已存在的节点名不允许静默覆盖。
+            # 更新模式 (SB_UPDATE_MODE=1) 下允许覆盖同名节点 —— 这是更新订阅/更新节点的正常语义。
+            if [[ -z "${SB_UPDATE_MODE:-}" ]] && [[ -f "$CLIENT_NODE_DIR/node-$t.json" ]]; then
+                print_err "节点名 '$t' 已存在 (重复节点名称), 已跳过, 未覆盖原有节点。请手动重命名后重新导入。"
+                continue
+            fi
+            if [[ -n "${_seen_import[$t]:-}" ]]; then
+                print_err "本次导入内节点名 '$t' 重复, 已跳过后续重复项。"
+                continue
+            fi
+            _seen_import[$t]=1
             IMPORTED_TAGS="$IMPORTED_TAGS $t"
               # 必须连 detour 依赖一起切出来。
               # shadowtls 是两层结构: shadowsocks(tag=X) detour→ shadowtls(tag=X-out, 带
@@ -1285,11 +1375,11 @@ add_node() {
             echo "{\"tag\":\"$t\",\"source\":\"share\",\"imported_at\":\"$(date -Is)\"}" > "$CLIENT_NODE_DIR/node-$t.meta"
             n=$((n+1))
         done <<< "$tags"
-          for t in $(jq -r '.outbounds[] | select(.type == "selector" or .type == "urltest" or .type == "direct") | .tag' "$tmp" 2>/dev/null) \
-                   $(jq -r '(.outbounds | map(select(.detour != null) | .detour)) as $deps | .outbounds[] | select((.tag as $t | $deps | index($t)) != null) | .tag' "$tmp" 2>/dev/null); do
+          while IFS= read -r t; do
               [[ -n "$t" ]] || continue
             rm -f "$CLIENT_NODE_DIR/node-$t.json" "$CLIENT_NODE_DIR/node-$t.txt" "$CLIENT_NODE_DIR/node-$t.meta"
-        done
+          done < <(jq -r '.outbounds[] | select(.type == "selector" or .type == "urltest" or .type == "direct") | .tag' "$tmp" 2>/dev/null
+                   jq -r '(.outbounds | map(select(.detour != null) | .detour)) as $deps | .outbounds[] | select((.tag as $t | $deps | index($t)) != null) | .tag' "$tmp" 2>/dev/null)
         rm -f "$tmp"
         regen_selector
         print_ok "已导入 $n 个节点 (单个链接全量分享); 现 $(node_count) 个可用节点"
@@ -1343,10 +1433,26 @@ add_node() {
     fi
 }
 
+add_node() { # 包装器: 失败时自动恢复最后一次可正常运行的配置
+    _add_node_impl "$@"; local rc=$?
+    if (( rc != 0 )); then
+        restore_last_good >/dev/null 2>&1 || true
+        print_warn "导入失败, 已恢复上一次可正常运行的配置"
+    fi
+    return $rc
+}
+
 import_one_outbound() {
     local tmp="$1" tag
     tag=$(jq -r '.outbounds[0].tag // empty' "$tmp" 2>/dev/null)
     [[ -n "$tag" ]] || { rm -f "$tmp"; print_err "配置无 outbound"; return 1; }
+    # 重复节点名称检测: 不允许静默覆盖原有节点。
+    # 更新模式下允许覆盖。
+    if [[ -z "${SB_UPDATE_MODE:-}" ]] && [[ -f "$CLIENT_NODE_DIR/node-$tag.json" ]]; then
+        rm -f "$tmp"
+        print_err "节点名 '$tag' 已存在 (重复节点名称), 已拒绝导入, 未覆盖原有节点。请手动重命名后重新导入。"
+        return 1
+    fi
     IMPORTED_TAGS="$IMPORTED_TAGS $tag"
     jq '{outbounds}' "$tmp" > "$CLIENT_NODE_DIR/node-$tag.json"
     echo "$IF_SOURCE" > "$CLIENT_NODE_DIR/node-$tag.txt"
@@ -1434,6 +1540,7 @@ sub_update_one() {
     pre=$(subs_get "$sid" | jq -r '.prefix // empty')
     nm=$(subs_get "$sid" | jq -r '.name // empty')
     print_msg "更新订阅「$nm」..."
+    save_last_good >/dev/null 2>&1 || true
 
     # 先备份旧节点, **拉取成功才替换**。
     #
@@ -1458,9 +1565,20 @@ sub_update_one() {
     # 执行期间让该变量临时可见, 但 add_node 内部再调的其它函数看不到它,
     # 会退回"询问前缀"分支 —— 更新订阅时又弹一次前缀输入, 前缀就丢了。
     export SB_SUBS_PREFIX="$pre"
-    if add_node "$url"; then
-        # 拉取成功, 旧节点清理掉残留的 (服务端改名过的那些)
-        for t in "${old[@]}"; do [[ -f "$t" ]] && rm -f "$t"; done
+    export SB_UPDATE_MODE=1
+    if _add_node_impl "$url"; then
+        # 拉取成功: 只清理"旧订阅里有、本次导入未覆盖"的残留节点 (服务端改名/删除过的那些)。
+        # 不能把 old[] 全删 —— 更新模式下同名节点是原地覆盖, 全删会把新导入的节点也删掉。
+        for t in "${old[@]}"; do
+            [[ -f "$t" ]] || continue
+            local _base _tag
+            _base=$(basename "$t")
+            _tag=${_base#node-}; _tag=${_tag%.json}
+            case " ${IMPORTED_TAGS:-} " in
+                *" ${_tag} "*) ;;  # 本次导入已覆盖, 保留
+                *) rm -f "${t%.json}".* ;;
+            esac
+        done
         rc=0
     else
         # 失败: 恢复旧节点, 一个都不能少
@@ -1469,11 +1587,14 @@ sub_update_one() {
                 [[ -f "$t" ]] || continue
                 cp -f "$t" "$CLIENT_NODE_DIR/"
             done
+            regen_selector >/dev/null 2>&1 || true
             print_warn "拉取失败, 已还原该订阅原有的 ${#old[@]} 个节点"
+        else
+            restore_last_good >/dev/null 2>&1 || true
         fi
         rc=1
     fi
-    unset SB_SUBS_PREFIX
+    unset SB_SUBS_PREFIX SB_UPDATE_MODE
     rm -rf "$bdir"
     return $rc
 }
@@ -1600,6 +1721,8 @@ sub_delete_one() {
 
 update_node() {
     # 同一个 share URL 会被多个节点共用, 必须去重, 否则重复下载会消耗服务端 max_uses
+    save_last_good >/dev/null 2>&1 || true
+    export SB_UPDATE_MODE=1
     local f src done_src=" " n=0 bad=0
     for f in "$CLIENT_NODE_DIR"/node-*.txt; do
         [[ -f "$f" ]] || continue
@@ -1609,14 +1732,19 @@ update_node() {
         done_src="$done_src$src "
         local shared; shared=$(grep -lF "$src" "$CLIENT_NODE_DIR"/node-*.txt 2>/dev/null | wc -l)
         print_msg "重新拉取分享链接 ($shared 个节点共用)"
-        if add_node "$src"; then n=$((n+1)); else bad=$((bad+1)); fi
+        if _add_node_impl "$src"; then n=$((n+1)); else bad=$((bad+1)); fi
     done
     if (( n == 0 && bad == 0 )); then
         print_warn "没有可更新的 share 链接 (仅本地导入的节点无法重拉)"
     elif (( bad > 0 )); then
         print_warn "$bad 个分享来源拉取失败 (链接可能已过期/用尽), 原有配置保持不变"
     fi
+    if (( bad > 0 && n == 0 )); then
+        restore_last_good >/dev/null 2>&1 || true
+        print_warn "更新全部失败, 已恢复上一次可正常运行的配置"
+    fi
     (( n > 0 )) && print_ok "已更新 $n 个分享来源, 现 $(node_count) 个可用节点"
+    unset SB_UPDATE_MODE
     return 0
 }
 
